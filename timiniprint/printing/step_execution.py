@@ -2,10 +2,27 @@ from __future__ import annotations
 
 import asyncio
 import time
+from typing import TYPE_CHECKING
 
 from ..protocol import ProtocolReplyExpectation, ProtocolStep, ProtocolStepOperation
 from ..protocol.steps import reply_matches_expectation
-from .runtime.base import RuntimeSessionApi
+if TYPE_CHECKING:
+    from .runtime.base import RuntimeSessionApi
+
+
+_MAX_QUERY_REPLY_BYTES = 65536
+
+
+class ProtocolReplyError(RuntimeError):
+    """A required protocol reply was missing or did not satisfy its step."""
+
+    def __init__(self, step: ProtocolStep, reply: bytes | None) -> None:
+        self.step = step
+        self.reply = reply
+        super().__init__(
+            f"Required protocol reply for {step.label!r} was not confirmed: "
+            f"got {bytes_preview(reply)}"
+        )
 
 
 async def execute_protocol_step(
@@ -20,20 +37,24 @@ async def execute_protocol_step(
         await session.send_standard_payload(step.data)
         return None
     if step.operation is ProtocolStepOperation.WAIT:
-        return await _execute_wait_step(
+        reply = await _execute_wait_step(
             session,
             step,
             timeout=timeout,
             log_prefix=log_prefix,
         )
-    if step.operation is ProtocolStepOperation.QUERY:
-        return await _execute_query_step(
+    elif step.operation is ProtocolStepOperation.QUERY:
+        reply = await _execute_query_step(
             session,
             step,
             timeout=timeout,
             log_prefix=log_prefix,
         )
-    raise ValueError(f"Unsupported protocol step operation: {step.operation.value}")
+    else:
+        raise ValueError(f"Unsupported protocol step operation: {step.operation.value}")
+    if step.reply_required and not reply_matches_for(step, reply):
+        raise ProtocolReplyError(step, reply)
+    return reply
 
 
 async def _execute_wait_step(
@@ -47,7 +68,7 @@ async def _execute_wait_step(
     if reply_complete is None:
         return None
     wait_timeout = timeout if step.timeout_sec is None else step.timeout_sec
-    reply = await session.wait_for_notification(
+    reply = await session.wait_for_reply(
         step.label,
         reply_complete,
         timeout=wait_timeout,
@@ -120,13 +141,25 @@ async def _query_once(
         await session.send_standard_payload(step.data)
         reply = None
     else:
+        # Atomic notification queries expose individual fragments, whereas
+        # protocol matchers consume the accumulated reply, just like query_control_packet.
+        buffer = bytearray()
+
+        def complete(fragment: bytes) -> bool:
+            if len(buffer) + len(fragment) > _MAX_QUERY_REPLY_BYTES:
+                raise RuntimeError("Protocol query reply exceeded the reassembly limit")
+            buffer.extend(fragment)
+            return reply_complete(bytes(buffer))
+
         reply = await session.send_control_packet_wait_notification(
             step.data,
             label=step.label,
-            match=reply_complete,
+            match=complete,
             timeout=query_timeout,
             required=False,
         )
+        if buffer:
+            reply = bytes(buffer)
     session.report_debug(
         f"{log_prefix} query {step.label}: "
         f"tx={bytes_preview(step.data)} rx={bytes_preview(reply)}"
@@ -164,3 +197,59 @@ def bytes_preview(data: bytes | None) -> str:
     if len(data) <= 32:
         return data.hex(" ")
     return f"{data[:16].hex(' ')} ... {data[-16:].hex(' ')} ({len(data)} bytes)"
+
+
+async def execute_protocol_steps(
+    session: RuntimeSessionApi,
+    steps: tuple[ProtocolStep, ...],
+    *,
+    timeout: float,
+    log_prefix: str = "Protocol",
+) -> bool:
+    if not session.can_send_standard_payload():
+        return False
+    if any(step.operation is ProtocolStepOperation.QUERY for step in steps):
+        if (
+            not session.can_query_control_packet()
+            and not session.can_send_control_packet_wait_notification()
+        ):
+            session.report_warning(
+                short="Protocol query unavailable",
+                detail=(
+                    "This job needs request/response protocol steps, but the current transport "
+                    "cannot query replies or send BLE notification queries. Protocol steps cannot run."
+                ),
+            )
+            return False
+    if any(step.operation is ProtocolStepOperation.WAIT for step in steps):
+        if not session.can_wait_for_reply():
+            session.report_warning(
+                short="Protocol wait unavailable",
+                detail=(
+                    "This job needs a passive protocol reply wait, but the current transport "
+                    "cannot receive protocol replies. Protocol steps cannot run."
+                ),
+            )
+            return False
+
+    for step in steps:
+        reply = await execute_protocol_step(session, step, timeout=timeout, log_prefix=log_prefix)
+        if step.operation is ProtocolStepOperation.WAIT:
+            if not reply_matches_for(step, reply):
+                session.report_warning(
+                    short=f"Protocol {step.label} wait mismatch",
+                    detail=(
+                        f"Protocol wait {step.label!r} did not receive the expected notification, "
+                        f"got {bytes_preview(reply)}. Continuing, but the printer may reject the job."
+                    ),
+                )
+            continue
+        if step.operation is ProtocolStepOperation.QUERY and not reply_matches_for(step, reply):
+            session.report_warning(
+                short=f"Protocol {step.label} reply mismatch",
+                detail=(
+                    f"Protocol step {step.label!r} expected {step.expect.value}, "
+                    f"got {bytes_preview(reply)}. Continuing, but the printer may reject the job."
+                ),
+            )
+    return True

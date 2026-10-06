@@ -7,6 +7,7 @@ from ..protocol.job import ProtocolJob
 
 if TYPE_CHECKING:
     from ..devices import PrinterDevice
+    from ..devices.bluetooth_profiles import BleTransportProfile
 
 
 class PrinterConnection(Protocol):
@@ -20,12 +21,24 @@ class PrinterConnection(Protocol):
 class RuntimeProbeConnection(PrinterConnection, Protocol):
     """Optional connection extension used by ``prepare_connection_runtime``."""
 
+    @property
+    def active_ble_profile(self) -> BleTransportProfile | None:
+        """Applied GATT profile, or None for a non-BLE connection."""
+        ...
+
     async def attach_runtime_controller(
         self,
         runtime_controller: object,
         *,
         timeout: float = 1.0,
-    ) -> None: ...
+    ) -> None:
+        """Stop/detach the previous controller in its owning event loop.
+
+        Initialize on first attachment only. Replacements are already prepared;
+        None detaches without installing a new receiver. Disconnect also stops
+        the attached controller before releasing transport resources.
+        """
+        ...
 
     def can_send_control_packet(self) -> bool: ...
 
@@ -34,6 +47,8 @@ class RuntimeProbeConnection(PrinterConnection, Protocol):
     def can_send_bulk_payload(self) -> bool: ...
 
     def can_query_control_packet(self) -> bool: ...
+
+    def can_wait_for_reply(self) -> bool: ...
 
     def can_wait_for_notification(self) -> bool: ...
 
@@ -47,6 +62,15 @@ class RuntimeProbeConnection(PrinterConnection, Protocol):
         *,
         timeout: float = 1.0,
         reply_complete: Callable[[bytes], bool] | None = None,
+    ) -> bytes | None: ...
+
+    async def wait_for_reply(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        *,
+        timeout: float,
+        required: bool = True,
     ) -> bytes | None: ...
 
     async def wait_for_notification(

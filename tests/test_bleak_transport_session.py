@@ -1,5 +1,10 @@
 from __future__ import annotations
 
+from timiniprint.devices import PrinterCatalog
+
+from timiniprint.printing import PrinterNotReadyError
+from timiniprint.protocol import PrinterStatusCode
+
 import asyncio
 import time
 import unittest
@@ -20,13 +25,11 @@ from timiniprint.devices.bluetooth_profiles import (
     get_ble_transport_profile,
 )
 from timiniprint.printing.runtime.v5c import V5CRuntimeController
+from timiniprint.printing.runtime.tiny import TinyRuntimeController
 from timiniprint.printing.runtime.v5g import V5GRuntimeController
 from timiniprint.printing.runtime.v5g_density import DensityLevels
 from timiniprint.printing.runtime.v5x import V5XRuntimeController
 from timiniprint.printing.runtime.v5x_density import adjust_density_payload, start_delay_ms
-from timiniprint.protocol.families import (
-    split_prefixed_bulk_stream,
-)
 from timiniprint.protocol.family import ProtocolFamily
 from timiniprint.protocol.families.v5g import (
     V5G_CONNECT_QUERY_PACKET,
@@ -43,9 +46,11 @@ from timiniprint.protocol.families.v5x import (
     V5X_NOTIFY_START_READY,
     V5X_NOTIFY_TRIGGER_STATUS_POLL,
     V5X_STATUS_POLL_PACKET,
+    split_print_stream,
 )
 from timiniprint.protocol.families.v5c import V5C_CONNECT_INIT_PACKET
-from timiniprint.protocol.packet import crc8_value, make_packet, prefixed_packet_opcode
+from timiniprint.protocol.families.tiny import TINY_NOTIFY_RESUME
+from timiniprint.protocol.packet import make_packet, prefixed_packet_opcode
 from timiniprint.protocol.steps import ProtocolStep
 from timiniprint.transport.bluetooth.adapters.bleak_adapter_endpoint_resolver import (
     _BleWriteEndpointResolver,
@@ -83,10 +88,6 @@ class _Client:
     async def stop_notify(self, char_uuid):
         self.stop_notify_calls.append(char_uuid)
         self.notify_callbacks.pop(char_uuid, None)
-
-
-def _v5x_tail_packets() -> tuple[bytes, ...]:
-    return (V5X_FINALIZE_PACKET,)
 
 
 def _to_namespace(value):
@@ -159,6 +160,8 @@ def _enable_notification_waits(session: _BleakTransportSession) -> None:
 
 
 def _runtime_controller_for_test(family: ProtocolFamily):
+    if family in {ProtocolFamily.TINY, ProtocolFamily.TINY_PREFIXED}:
+        return TinyRuntimeController()
     if family is ProtocolFamily.V5G:
         return V5GRuntimeController()
     if family is ProtocolFamily.V5X:
@@ -182,15 +185,15 @@ class _NotificationCountingController:
     def __init__(self) -> None:
         self.notifications: list[bytes] = []
 
-    def adopt_previous(self, previous) -> None:
-        _ = previous
-
     async def initialize_connection(self, session, *, mtu_size: int, timeout: float) -> None:
         _ = mtu_size, timeout
         session.handle_notification(b"during init")
 
     async def after_initialize(self, session, *, timeout: float) -> None:
         _ = session, timeout
+
+    async def stop(self, session) -> None:
+        pass
 
     def handle_notification(self, session, payload: bytes) -> None:
         _ = session
@@ -620,6 +623,28 @@ class BleakTransportSessionTests(unittest.TestCase):
             [b"before attach", b"during init"],
         )
 
+    def test_prepared_controller_replacement_and_detach_do_not_reinitialize(self) -> None:
+        reporter, _sink = build_capture_reporter()
+        session = _BleakTransportSession(
+            get_ble_transport_profile(ProtocolFamily.V5X),
+            _BleWriteEndpointResolver(reporter=reporter),
+            reporter,
+        )
+        first = _NotificationCountingController()
+        selected = _NotificationCountingController()
+
+        async def run():
+            await session.attach_runtime_controller(first, mtu_size=180, timeout=0.01)
+            selected.notifications.append(b"negotiated state")
+            await session.attach_runtime_controller(selected, mtu_size=180, timeout=0.01)
+            session.handle_notification(b"new status")
+            await session.attach_runtime_controller(None, mtu_size=180, timeout=0.01)
+            session.handle_notification(b"after detach")
+
+        asyncio.run(run())
+        self.assertEqual(first.notifications, [b"during init"])
+        self.assertEqual(selected.notifications, [b"negotiated state", b"new status"])
+
     def test_initialize_connection_waits_for_family_settle_delay(self) -> None:
         session, client = self._make_session(ProtocolFamily.V5X)
         cmd = _Char("0000ae01-0000-1000-8000-00805f9b34fb", ["write-without-response"])
@@ -831,7 +856,10 @@ class BleakTransportSessionTests(unittest.TestCase):
                 session.handle_notification(make_packet(0xD3, bytes([28]), ProtocolFamily.V5G))
 
             task = asyncio.create_task(notify_temperature())
-            await runtime_controller.probe_capabilities(session, timeout=0.2)
+            await runtime_controller.prepare(
+                PrinterCatalog.load().device_from_profile("v5g_small_203"),
+                session, timeout=0.2,
+            )
             await task
 
         asyncio.run(run())
@@ -846,7 +874,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(temperature_c=60)
         runtime_controller = _make_v5g_controller(
             helper_kind="mx10",
             profile_runtime_preset_key="mx06",
@@ -855,6 +882,7 @@ class BleakTransportSessionTests(unittest.TestCase):
             applies_d2_status=True,
             applies_didian_status=False,
         )
+        runtime_controller.debug_update(temperature_c=60)
         data = (
             make_packet(0xA4, bytes([0x33]), ProtocolFamily.V5G)
             + make_packet(0xBE, bytes([0x00]), ProtocolFamily.V5G)
@@ -885,7 +913,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(temperature_c=54)
         runtime_controller = _make_v5g_controller(
             helper_kind="mx10",
             profile_runtime_preset_key="mx06",
@@ -894,6 +921,7 @@ class BleakTransportSessionTests(unittest.TestCase):
             applies_d2_status=True,
             applies_didian_status=False,
         )
+        runtime_controller.debug_update(temperature_c=54)
         data = (
             make_packet(0xA4, bytes([0x33]), ProtocolFamily.V5G)
             + make_packet(0xBE, bytes([0x00]), ProtocolFamily.V5G)
@@ -924,7 +952,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(temperature_c=50)
         runtime_controller = _make_v5g_controller(
             helper_kind="mx10",
             profile_runtime_preset_key="mx06",
@@ -933,6 +960,7 @@ class BleakTransportSessionTests(unittest.TestCase):
             applies_d2_status=True,
             applies_didian_status=False,
         )
+        runtime_controller.debug_update(temperature_c=50)
         density_packet = _v5g_density_packet(180)
         data = (
             make_packet(0xA4, bytes([0x33]), ProtocolFamily.V5G)
@@ -965,7 +993,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(temperature_c=60)
         runtime_controller = _make_v5g_controller(
             helper_kind="pd01",
             profile_runtime_preset_key="mx11",
@@ -974,6 +1001,7 @@ class BleakTransportSessionTests(unittest.TestCase):
             applies_d2_status=False,
             applies_didian_status=False,
         )
+        runtime_controller.debug_update(temperature_c=60)
         data = (
             make_packet(0xA4, bytes([0x33]), ProtocolFamily.V5G)
             + make_packet(0xBE, bytes([0x00]), ProtocolFamily.V5G)
@@ -1004,11 +1032,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(
-            d2_status=True,
-            last_complete_time=time.time(),
-            last_single_density_value=150,
-        )
         runtime_controller = _make_v5g_controller(
             helper_kind="mx06",
             profile_runtime_preset_key="mx06",
@@ -1016,6 +1039,11 @@ class BleakTransportSessionTests(unittest.TestCase):
             text_levels=DensityLevels(low=100, middle=130, high=150),
             applies_d2_status=True,
             applies_didian_status=False,
+        )
+        runtime_controller.debug_update(
+            d2_status=True,
+            last_complete_time=time.time(),
+            last_single_density_value=150,
         )
         data = (
             make_packet(0xA4, bytes([0x33]), ProtocolFamily.V5G)
@@ -1047,11 +1075,6 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_selection_strategy = "preferred_uuid"
         session.bindings.write_response_preference = False
         session.bindings.write_char_uuid = cmd.uuid
-        _controller(session).debug_update(
-            d2_status=True,
-            last_complete_time=time.time(),
-            last_print_record_density=150,
-        )
         runtime_controller = _make_v5g_controller(
             helper_kind="mx06",
             profile_runtime_preset_key="mx06",
@@ -1059,6 +1082,11 @@ class BleakTransportSessionTests(unittest.TestCase):
             text_levels=DensityLevels(low=100, middle=130, high=150),
             applies_d2_status=True,
             applies_didian_status=False,
+        )
+        runtime_controller.debug_update(
+            d2_status=True,
+            last_complete_time=time.time(),
+            last_print_record_density=150,
         )
         density_packet = _v5g_density_packet(180)
         data = (
@@ -1161,20 +1189,15 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.bulk_write_char_uuid = bulk.uuid
 
         data = (
-            V5X_GET_SERIAL_PACKET
-            + bytes.fromhex("2221A20001005D94FF")
-            + bytes.fromhex("2221A9000600010030010000EBFF")
+            bytes.fromhex("2221A20001005D94FF")
+            + bytes.fromhex("2221A9000400010030010000")
             + (b"\xAA\x55" * 16)
             + V5X_FINALIZE_PACKET
         )
 
         async def run() -> None:
             async def notify() -> None:
-                while len(client.calls) < 1:
-                    await asyncio.sleep(0.001)
-                session.handle_notification(V5X_NOTIFY_GET_SERIAL_ACK)
-                session.handle_notification(V5X_NOTIFY_START_READY)
-                while len(client.calls) < 3:
+                while len(client.calls) < 2:
                     await asyncio.sleep(0.001)
                 session.handle_notification(V5X_NOTIFY_START_PRINT_OK)
 
@@ -1186,9 +1209,8 @@ class BleakTransportSessionTests(unittest.TestCase):
 
         self.assertEqual(client.calls[0][0], cmd.uuid)
         self.assertEqual(client.calls[1][0], cmd.uuid)
-        self.assertEqual(client.calls[2][0], cmd.uuid)
-        self.assertEqual(client.calls[3][0], bulk.uuid)
-        self.assertEqual(client.calls[4][0], cmd.uuid)
+        self.assertEqual(client.calls[2][0], bulk.uuid)
+        self.assertEqual(client.calls[3][0], cmd.uuid)
 
     def test_bulk_send_uses_chunk_cap_from_transport_profile(self) -> None:
         reporter, _ = build_capture_reporter()
@@ -1294,19 +1316,15 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.bulk_write_char_uuid = bulk.uuid
 
         data = (
-            V5X_GET_SERIAL_PACKET
-            + bytes.fromhex("2221A20001005D94FF")
-            + bytes.fromhex("2221A9000600010030010000EBFF")
+            bytes.fromhex("2221A20001005D94FF")
+            + bytes.fromhex("2221A9000400010030010000")
             + (b"\xAA\x55" * 8)
             + V5X_FINALIZE_PACKET
         )
 
         async def run_once() -> None:
+            session.handle_notification(V5X_NOTIFY_START_READY)
             async def notify() -> None:
-                while len(client.calls) < 1:
-                    await asyncio.sleep(0.001)
-                session.handle_notification(V5X_NOTIFY_GET_SERIAL_ACK)
-                session.handle_notification(V5X_NOTIFY_START_READY)
                 while True:
                     if client.calls and client.calls[-1][1].startswith(bytes.fromhex("2221A900")):
                         break
@@ -1323,18 +1341,16 @@ class BleakTransportSessionTests(unittest.TestCase):
         asyncio.run(run_once())
 
         self.assertEqual(
-            [call[1] for call in first_job_calls[:3]],
+            [call[1] for call in first_job_calls[:2]],
             [
-                V5X_GET_SERIAL_PACKET,
                 bytes.fromhex("2221A20001005D94FF"),
-                bytes.fromhex("2221A9000600010030010000EBFF"),
+                bytes.fromhex("2221A9000400010030010000"),
             ],
         )
         self.assertEqual(
-            [call[1] for call in client.calls[:2]],
+            [call[1] for call in client.calls[:1]],
             [
-                V5X_GET_SERIAL_PACKET,
-                bytes.fromhex("2221A9000600010030010000EBFF"),
+                bytes.fromhex("2221A9000400010030010000"),
             ],
         )
 
@@ -1425,7 +1441,7 @@ class BleakTransportSessionTests(unittest.TestCase):
         self.assertIn("error_group=0x02", warnings[0].detail)
         self.assertIn("error_code=0x09", warnings[0].detail)
 
-    def test_v5x_b3_warns_without_blocking_session(self) -> None:
+    def test_v5x_truncated_b3_is_reported_without_sending_a_reply(self) -> None:
         session, _, sink = self._make_session_with_sink(ProtocolFamily.V5X)
 
         session.handle_notification(make_packet(0xB3, bytes([0x01]), ProtocolFamily.V5X))
@@ -1433,8 +1449,9 @@ class BleakTransportSessionTests(unittest.TestCase):
 
         self.assertTrue(_v5x_state(session).mxw_sign_requested)
         warnings = [msg for msg in sink.messages if msg.level == "warning"]
-        self.assertEqual(len(warnings), 1)
-        self.assertEqual(warnings[0].short, "V5X printer requested an additional signing step")
+        self.assertEqual(len(warnings), 2)
+        self.assertEqual(warnings[0].short, "Invalid V5X signing challenge")
+        self.assertEqual(_v5x_state(session).mxw_sign_responses_sent, 0)
 
     def test_v5x_density_is_adjusted_using_session_state_and_coverage(self) -> None:
         session, _ = self._make_session(ProtocolFamily.V5X)
@@ -1447,13 +1464,11 @@ class BleakTransportSessionTests(unittest.TestCase):
             )
         )
 
-        split = split_prefixed_bulk_stream(
+        split = split_print_stream(
             bytes.fromhex("2221A20001005D94FF")
-            + bytes.fromhex("2221A9000600010030010000EBFF")
+            + bytes.fromhex("2221A9000400010030010000")
             + (b"\xAA\x55" * 16)
             + V5X_FINALIZE_PACKET,
-            ProtocolFamily.V5X,
-            _v5x_tail_packets(),
         )
         context = session._runtime_controller._build_job_context(session, split)
         self.assertIsNotNone(context)
@@ -1471,12 +1486,10 @@ class BleakTransportSessionTests(unittest.TestCase):
     def test_v5x_start_delay_prefers_gaoya_high_coverage_rule(self) -> None:
         session, _ = self._make_session(ProtocolFamily.V5X)
         _controller(session).debug_update(print_head_type="gaoya")
-        split = split_prefixed_bulk_stream(
-            bytes.fromhex("2221A9000600010030010000EBFF")
+        split = split_print_stream(
+            bytes.fromhex("2221A9000400010030010000")
             + (b"\xAA\x55" * 16)
             + V5X_FINALIZE_PACKET,
-            ProtocolFamily.V5X,
-            _v5x_tail_packets(),
         )
         context = session._runtime_controller._build_job_context(session, split)
         self.assertIsNotNone(context)
@@ -1492,12 +1505,10 @@ class BleakTransportSessionTests(unittest.TestCase):
     def test_v5x_start_delay_uses_short_density_settle_for_lower_coverage(self) -> None:
         session, _ = self._make_session(ProtocolFamily.V5X)
         _controller(session).debug_update(print_head_type="diya")
-        split = split_prefixed_bulk_stream(
-            bytes.fromhex("2221A9000600010030010000EBFF")
+        split = split_print_stream(
+            bytes.fromhex("2221A9000400010030010000")
             + (b"\x80" * 8)
             + V5X_FINALIZE_PACKET,
-            ProtocolFamily.V5X,
-            _v5x_tail_packets(),
         )
         context = session._runtime_controller._build_job_context(session, split)
         self.assertIsNotNone(context)
@@ -1510,15 +1521,12 @@ class BleakTransportSessionTests(unittest.TestCase):
 
         self.assertEqual(delay_ms, 60)
 
-    def test_v5x_gray_job_context_recognizes_len2_start_packet(self) -> None:
+    def test_v5x_gray_job_context_recognizes_gray_mode(self) -> None:
         session, _ = self._make_session(ProtocolFamily.V5X)
-        height_bytes = bytes([0x01, 0x00])
-        split = split_prefixed_bulk_stream(
-            (bytes.fromhex("2221A9000200") + height_bytes + bytes([crc8_value(height_bytes), 0xFF]))
+        split = split_print_stream(
+            bytes.fromhex("2221A9000400010030020000")
             + bytes.fromhex("FEDCBA98")
             + V5X_FINALIZE_PACKET,
-            ProtocolFamily.V5X,
-            _v5x_tail_packets(),
         )
 
         context = session._runtime_controller._build_job_context(session, split)
@@ -1573,7 +1581,7 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.write_char_uuid = cmd.uuid
         session.bindings.bulk_write_char_uuid = bulk.uuid
 
-        data = V5X_GET_SERIAL_PACKET + (b"\xAA\x55" * 8) + V5X_FINALIZE_PACKET
+        data = bytes.fromhex("2221A9000400010030000000") + (b"\xAA\x55" * 8) + V5X_FINALIZE_PACKET
 
         async def run() -> None:
             with self.assertRaises(TimeoutError):
@@ -1602,8 +1610,7 @@ class BleakTransportSessionTests(unittest.TestCase):
         session.bindings.bulk_write_char_uuid = bulk.uuid
 
         data = (
-            V5X_GET_SERIAL_PACKET
-            + bytes.fromhex("2221A9000600010030010000EBFF")
+            bytes.fromhex("2221A9000400010030010000")
             + (b"\xAA\x55" * 8)
             + V5X_FINALIZE_PACKET
         )
@@ -1612,15 +1619,12 @@ class BleakTransportSessionTests(unittest.TestCase):
             async def notify() -> None:
                 while len(client.calls) < 1:
                     await asyncio.sleep(0.001)
-                session.handle_notification(V5X_NOTIFY_GET_SERIAL_ACK)
-                session.handle_notification(V5X_NOTIFY_START_READY)
-                while len(client.calls) < 2:
-                    await asyncio.sleep(0.001)
                 session.handle_notification(make_packet(0xA9, bytes([0x03]), ProtocolFamily.V5X))
 
             task = asyncio.create_task(notify())
-            with self.assertRaisesRegex(RuntimeError, "status=0x03"):
+            with self.assertRaisesRegex(PrinterNotReadyError, "status=0x03") as caught:
                 await _send_v5x_runtime_payload(session, client, data)
+            self.assertEqual(caught.exception.reasons, (PrinterStatusCode.NOT_READY,))
             await task
 
         asyncio.run(run())
@@ -1675,6 +1679,37 @@ class BleakTransportSessionTests(unittest.TestCase):
 
         self.assertEqual(client.calls, [])
         self.assertFalse(session.flow_can_write)
+
+    def test_tiny_flow_resume_uses_profile_timeout_instead_of_send_timeout(self) -> None:
+        session, client = self._make_session(ProtocolFamily.TINY)
+        write_char = _Char(
+            "0000ae01-0000-1000-8000-00805f9b34fb",
+            ["write-without-response"],
+        )
+        session.bindings.write_char = write_char
+        session.bindings.write_selection_strategy = "preferred_uuid"
+        session.bindings.write_response_preference = False
+        session.bindings.write_char_uuid = write_char.uuid
+        session.flow_can_write = False
+
+        async def run() -> None:
+            async def resume() -> None:
+                await asyncio.sleep(0.02)
+                session.handle_notification(TINY_NOTIFY_RESUME)
+
+            task = asyncio.create_task(resume())
+            await session.send(
+                client,
+                b"ABC",
+                mtu_size=180,
+                timeout=0.01,
+            )
+            await task
+
+        asyncio.run(run())
+
+        self.assertEqual(client.calls, [(write_char.uuid, b"ABC", False)])
+        self.assertTrue(session.flow_can_write)
 
     def test_v5c_notifications_update_session_state(self) -> None:
         session, _ = self._make_session(ProtocolFamily.V5C)

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, replace
 from enum import Enum
-from typing import TYPE_CHECKING, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Callable, Optional, Tuple, Union
 
 from ..protocol.family import ProtocolFamily
 from ..protocol.types import ImagePipelineConfig
@@ -79,7 +79,16 @@ TransportTarget = Union[BluetoothTarget, SerialTarget]
 
 @dataclass(frozen=True)
 class PrinterDevice:
-    """Concrete runtime printer description shared by protocol and transport."""
+    """Immutable printer description, not a live connection or status snapshot.
+
+    The profile supplies geometry/defaults; the family, variant and image
+    pipeline select the recipe. ``transport_target=None`` allows offline job
+    building but supplies no connection destination. ``model_key`` identifies
+    a catalog model and can be empty for profile-only construction.
+
+    Discovery may return provisional geometry. After connecting, use the device
+    returned by ``ConnectedPrinter.printer_device()`` for printing and controls.
+    """
 
     display_name: str
     profile: "PrinterProfile"
@@ -89,7 +98,7 @@ class PrinterDevice:
     runtime_settings: Optional["RuntimeSettings"] = None
     transport_target: Optional[TransportTarget] = None
     model_key: str = ""
-    origin_app_packages: Tuple[str, ...] = ()
+    origin_ids: Tuple[str, ...] = ()
 
     @property
     def name(self) -> str:
@@ -131,3 +140,76 @@ class PrinterDevice:
     def with_transport_target(self, transport_target: Optional[TransportTarget]) -> "PrinterDevice":
         """Return a copy of this device with a different transport target."""
         return replace(self, transport_target=transport_target)
+
+    def with_protocol_variant(self, variant: str | None) -> "PrinterDevice":
+        """Select one effective variant, keeping the exported profile consistent."""
+        return replace(
+            self,
+            protocol_variant=variant,
+            profile=replace(
+                self.profile,
+                protocol_default=replace(
+                    self.profile.protocol_default,
+                    type=self.protocol_family,
+                    packets_type=variant,
+                ),
+            ),
+        )
+
+    def with_print_profile(
+        self,
+        profile: "PrinterProfile",
+        *,
+        image_pipeline: ImagePipelineConfig | None = None,
+    ) -> "PrinterDevice":
+        """Replace print defaults without changing this device's effective recipe.
+
+        Geometry/profile refinements must not reset model-level protocol or
+        raster overrides to the catalog template's defaults.
+        """
+        pipeline = image_pipeline if image_pipeline is not None else self.image_pipeline
+        profile = replace(
+            profile,
+            protocol_default=replace(
+                profile.protocol_default,
+                type=self.protocol_family,
+                packets_type=self.protocol_variant,
+            ),
+            default_image_pipeline=pipeline,
+        )
+        return replace(self, profile=profile, image_pipeline=pipeline)
+
+    def resolve_for_connection(
+        self,
+        connected_device: "PrinterDevice",
+        *,
+        refine_profile: Callable[["PrinterProfile"], "PrinterProfile"] | None = None,
+    ) -> "PrinterDevice":
+        """Assemble the final device from a confirmed recipe and an open selection.
+
+        This device owns identity, protocol, raster and runtime settings. Keep
+        user profile overrides only when both selections use the same catalog
+        profile; sharing a Bluetooth name or model key alone is not sufficient.
+        Apply ``refine_profile`` afterwards so confirmed hardware constraints
+        win over those overrides. It must be a pure profile transformation.
+
+        Family preparation validates any manual recipe before calling this
+        method. Connection address and stream settings always remain unchanged;
+        runtime preparation must still validate the actual GATT bindings.
+        """
+        profile = (connected_device.profile if self.profile_key == connected_device.profile_key
+                   else self.profile)
+        if refine_profile is not None:
+            profile = refine_profile(profile)
+        selected = self.with_print_profile(profile)
+        return replace(
+            selected,
+            display_name=connected_device.display_name,
+            transport_target=connected_device.transport_target,
+            profile=replace(
+                selected.profile,
+                use_spp=connected_device.profile.use_spp,
+                stream=connected_device.profile.stream,
+                ble_mtu_request=connected_device.profile.ble_mtu_request,
+            ),
+        )

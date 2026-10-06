@@ -11,12 +11,15 @@ class ProtocolCommandSet(str, Enum):
     V5X = "v5x"
     V5C = "v5c"
     DCK = "dck"
-    ELEPH_HPRT_ESC = "eleph_hprt_esc"
+    TOPRINT_HPRT_ESC = "toprint_hprt_esc"
     INSTAPRINT_CORE = "instaprint_core"
     NIIMBOT = "niimbot"
     ELEPH_TSPL = "eleph_tspl"
+    ELEPH_ESC = "eleph_esc"
+    TOPRINT_TSPL = "toprint_tspl"
     PHOMEMO_ESC = "phomemo_esc"
     FUNNY_LX = "funny_lx"
+    YK_ASTRA_P1 = "yk_astra_p1"
 
 
 @dataclass(frozen=True)
@@ -34,12 +37,15 @@ class ProtocolFamily(str, Enum):
     V5X = "v5x"
     V5C = "v5c"
     DCK = "dck"
-    ELEPH_HPRT_ESC = "eleph_hprt_esc"
+    TOPRINT_HPRT_ESC = "toprint_hprt_esc"
     INSTAPRINT_CORE = "instaprint_core"
     NIIMBOT = "niimbot"
     ELEPH_TSPL = "eleph_tspl"
+    ELEPH_ESC = "eleph_esc"
+    TOPRINT_TSPL = "toprint_tspl"
     PHOMEMO_ESC = "phomemo_esc"
     FUNNY_LX = "funny_lx"
+    YK_ASTRA_P1 = "yk_astra_p1"
 
     @classmethod
     def from_value(cls, value: "ProtocolFamily | str | None") -> "ProtocolFamily":

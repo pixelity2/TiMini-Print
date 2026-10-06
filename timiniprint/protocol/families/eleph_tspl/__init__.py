@@ -1,4 +1,4 @@
-"""Eleph/ToPrint P1 TSPL-shaped command dialect."""
+"""Eleph-label P1 TSPL command dialect."""
 
 from __future__ import annotations
 
@@ -6,11 +6,7 @@ from ....raster import PixelFormat
 from ...plan import ProtocolPlan
 from ...types import ImageEncoding, ImagePipelineConfig, PaperMode
 from ..base import PrintJobRequest, ProtocolBehavior
-from .core import (
-    advance_paper_cmd,
-    build_p1_job,
-    retract_paper_cmd,
-)
+from .core import build_p1_job
 
 def build_job(request: PrintJobRequest) -> ProtocolPlan:
     return ProtocolPlan.stream(build_p1_job(request))
@@ -23,10 +19,9 @@ BEHAVIOR = ProtocolBehavior(
     ),
     image_encoding_support={
         ImageEncoding.ELEPH_TSPL_BITMAP: (PixelFormat.BW1,),
+        ImageEncoding.ELEPH_TSPL_ZLIB: (PixelFormat.BW1,),
     },
     supported_protocol_variants=("p1",),
-    supported_paper_modes=(PaperMode.TAG, PaperMode.PLAIN),
-    advance_paper_builder=advance_paper_cmd,
-    retract_paper_builder=retract_paper_cmd,
+    supported_paper_modes=(PaperMode.TAG,),
     job_builder=build_job,
 )

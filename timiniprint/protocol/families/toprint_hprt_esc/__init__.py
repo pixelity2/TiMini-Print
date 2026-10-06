@@ -1,4 +1,4 @@
-"""Eleph/ToPrint HPRT ESC command dialect."""
+"""ToPrint ``zl=1`` HPRT/ESC command dialect."""
 
 from __future__ import annotations
 
@@ -17,12 +17,13 @@ def build_job(request: PrintJobRequest) -> ProtocolPlan:
 
 
 BEHAVIOR = ProtocolBehavior(
+    print_controls=("blackening",),
     default_image_pipeline=ImagePipelineConfig(
         formats=(PixelFormat.BW1,),
-        encoding=ImageEncoding.ELEPH_HPRT_ESC_RASTER,
+        encoding=ImageEncoding.TOPRINT_HPRT_ESC_RASTER,
     ),
     image_encoding_support={
-        ImageEncoding.ELEPH_HPRT_ESC_RASTER: (PixelFormat.BW1,),
+        ImageEncoding.TOPRINT_HPRT_ESC_RASTER: (PixelFormat.BW1,),
     },
     supported_protocol_variants=("zl1",),
     supported_paper_modes=(PaperMode.TAG, PaperMode.PLAIN, PaperMode.BLACK_TAG),

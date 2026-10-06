@@ -49,6 +49,80 @@ class ProtocolCommandsTests(unittest.TestCase):
             self.packet.split_prefixed_packets(first + b"\x00", ProtocolFamily.V5X)
         )
 
+    def test_prefixed_packet_stream_decoder_handles_fragmented_and_coalesced_frames(self) -> None:
+        pause = bytes.fromhex("5178AE0101001070FF")
+        resume = bytes.fromhex("5178AE0101000000FF")
+        decoder = self.packet.PrefixedPacketStreamDecoder(ProtocolFamily.TINY)
+
+        self.assertEqual(decoder.feed(b"\x00\x51"), ())
+        packets = decoder.feed(pause[1:] + resume)
+
+        self.assertEqual([packet.raw for packet in packets], [pause, resume])
+        self.assertEqual(
+            [(packet.opcode, packet.flags, packet.payload) for packet in packets],
+            [(0xAE, 1, b"\x10"), (0xAE, 1, b"\x00")],
+        )
+        self.assertEqual(decoder.pending, b"")
+
+    def test_prefixed_payload_does_not_require_a_frame_trailer(self) -> None:
+        for family in (
+            ProtocolFamily.TINY,
+            ProtocolFamily.TINY_PREFIXED,
+            ProtocolFamily.V5X,
+            ProtocolFamily.V5C,
+            ProtocolFamily.V5G,
+        ):
+            for payload in (b"", b"\x00\xFF", bytes(range(256)) + b"\x23"):
+                packet = self.packet.make_packet(0xA9, payload, family)
+                for trailer_length in (0, 1, 2):
+                    with self.subTest(family=family, payload_length=len(payload), trailer_length=trailer_length):
+                        self.assertEqual(
+                            self.packet.prefixed_packet_payload(packet[:len(packet) - 2 + trailer_length], family),
+                            payload,
+                        )
+
+    def test_prefixed_payload_rejects_incomplete_header_or_payload(self) -> None:
+        for family in (ProtocolFamily.TINY, ProtocolFamily.TINY_PREFIXED, ProtocolFamily.V5X, ProtocolFamily.V5C):
+            packet = self.packet.make_packet(0xA9, b"\x00\x23", family)
+            for length in range(len(packet) - 2):
+                with self.subTest(family=family, length=length):
+                    self.assertIsNone(self.packet.prefixed_packet_payload(packet[:length], family))
+            wrong_prefix = b"\x00" + packet[1:]
+            self.assertIsNone(self.packet.prefixed_packet_payload(wrong_prefix, family))
+        self.assertIsNone(self.packet.prefixed_packet_payload(packet, ProtocolFamily.LUCK_NORMAL))
+
+    def test_prefixed_payload_reads_compact_v5x_notifications(self) -> None:
+        for packet_hex, expected in (
+            ("2221a90001000000", b"\x00"),
+            ("2221b1000900312e392e332e312e3200", b"1.9.3.1.2"),
+        ):
+            with self.subTest(packet=packet_hex):
+                self.assertEqual(
+                    self.packet.prefixed_packet_payload(bytes.fromhex(packet_hex), ProtocolFamily.V5X),
+                    expected,
+                )
+
+    def test_prefixed_payload_extraction_preserves_frame_boundaries(self) -> None:
+        packet = self.packet.make_packet(0xA9, b"\x00", ProtocolFamily.V5X)
+        without_trailer = packet[:-2]
+        self.assertEqual(self.packet.prefixed_packet_payload(without_trailer, ProtocolFamily.V5X), b"\x00")
+        self.assertIsNone(self.packet.prefixed_packet_length(without_trailer, 0, ProtocolFamily.V5X))
+        self.assertIsNone(self.packet.split_prefixed_packets(without_trailer, ProtocolFamily.V5X))
+        decoder = self.packet.PrefixedPacketStreamDecoder(ProtocolFamily.V5X)
+        self.assertEqual(decoder.feed(without_trailer), ())
+        self.assertEqual(decoder.pending, without_trailer)
+        self.assertEqual([frame.raw for frame in decoder.feed(packet[-2:])], [packet])
+
+    def test_prefixed_packet_stream_decoder_resynchronizes_after_invalid_crc(self) -> None:
+        pause = bytes.fromhex("5178AE0101001070FF")
+        resume = bytes.fromhex("5178AE0101000000FF")
+        invalid = pause[:-2] + b"\x00\xFF"
+        decoder = self.packet.PrefixedPacketStreamDecoder(ProtocolFamily.TINY)
+
+        packets = decoder.feed(invalid + resume)
+
+        self.assertEqual([packet.raw for packet in packets], [resume])
+
     def test_protocol_specs_expose_command_set(self) -> None:
         self.assertEqual(ProtocolFamily.TINY.command_set, ProtocolCommandSet.TINY)
         self.assertEqual(ProtocolFamily.TINY_PREFIXED.command_set, ProtocolCommandSet.TINY)
@@ -57,8 +131,9 @@ class ProtocolCommandsTests(unittest.TestCase):
         self.assertEqual(ProtocolFamily.V5X.command_set, ProtocolCommandSet.V5X)
         self.assertEqual(ProtocolFamily.V5C.command_set, ProtocolCommandSet.V5C)
         self.assertEqual(ProtocolFamily.DCK.command_set, ProtocolCommandSet.DCK)
-        self.assertEqual(ProtocolFamily.ELEPH_HPRT_ESC.command_set, ProtocolCommandSet.ELEPH_HPRT_ESC)
+        self.assertEqual(ProtocolFamily.TOPRINT_HPRT_ESC.command_set, ProtocolCommandSet.TOPRINT_HPRT_ESC)
         self.assertEqual(ProtocolFamily.ELEPH_TSPL.command_set, ProtocolCommandSet.ELEPH_TSPL)
+        self.assertEqual(ProtocolFamily.TOPRINT_TSPL.command_set, ProtocolCommandSet.TOPRINT_TSPL)
         self.assertEqual(ProtocolFamily.PHOMEMO_ESC.command_set, ProtocolCommandSet.PHOMEMO_ESC)
 
     def test_protocol_family_accepts_current_serialized_values(self) -> None:
@@ -70,8 +145,9 @@ class ProtocolCommandsTests(unittest.TestCase):
         self.assertEqual(ProtocolFamily.from_value("v5x"), ProtocolFamily.V5X)
         self.assertEqual(ProtocolFamily.from_value("v5c"), ProtocolFamily.V5C)
         self.assertEqual(ProtocolFamily.from_value("dck"), ProtocolFamily.DCK)
-        self.assertEqual(ProtocolFamily.from_value("eleph_hprt_esc"), ProtocolFamily.ELEPH_HPRT_ESC)
+        self.assertEqual(ProtocolFamily.from_value("toprint_hprt_esc"), ProtocolFamily.TOPRINT_HPRT_ESC)
         self.assertEqual(ProtocolFamily.from_value("eleph_tspl"), ProtocolFamily.ELEPH_TSPL)
+        self.assertEqual(ProtocolFamily.from_value("toprint_tspl"), ProtocolFamily.TOPRINT_TSPL)
         self.assertEqual(ProtocolFamily.from_value("phomemo_esc"), ProtocolFamily.PHOMEMO_ESC)
 
     def test_luck_normal_families_do_not_expose_prefixed_packet_layout(self) -> None:

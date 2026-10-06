@@ -24,18 +24,40 @@ from timiniprint.devices.profiles import (  # noqa: E402
 
 def _sample_names(model: dict[str, Any]) -> list[str]:
     samples: list[str] = []
-    for named_detection in model.get("detections", []):
-        detection = named_detection.get("detection", {})
+    for detection in model.get("detections", []):
+        if detection.get("all_of"):
+            prefixes = [str(value) for value in detection.get("prefixes", [])]
+            substrings = [str(value) for value in detection.get("substrings", [])]
+            exact_names = [str(value) for value in detection.get("exact_names", [])]
+            bases = exact_names or prefixes or [""]
+            for base in bases:
+                sample = base
+                for substring in substrings:
+                    if substring not in sample:
+                        sample += substring
+                suffixes = detection.get("suffixes", [])
+                if suffixes:
+                    samples.extend(
+                        sample if sample.endswith(str(suffix)) else sample + str(suffix)
+                        for suffix in suffixes
+                    )
+                else:
+                    samples.append(sample)
+            continue
         for name in detection.get("exact_names", []):
             samples.append(str(name))
         for prefix in detection.get("prefixes", []):
             prefix = str(prefix)
-            if prefix.endswith("-"):
+            if prefix.endswith(("-", "_")):
                 samples.append(prefix + "ABCD")
             else:
                 samples.append(prefix)
                 if "-" not in prefix:
                     samples.append(prefix + "-ABCD")
+        for substring in detection.get("substrings", []):
+            samples.append(str(substring))
+        for suffix in detection.get("suffixes", []):
+            samples.append("Printer" + str(suffix))
     deduped: list[str] = []
     seen: set[str] = set()
     for sample in samples:
@@ -47,21 +69,89 @@ def _sample_names(model: dict[str, Any]) -> list[str]:
 
 
 def _sample_addresses(model: dict[str, Any]) -> list[str | None]:
+    prefixes = [
+        str(value).upper().replace(":", "").replace("-", "")
+        for detection in model.get("detections", [])
+        for value in detection.get("mac_prefixes", [])
+    ]
     suffixes = [
         str(value).upper()
-        for named_detection in model.get("detections", [])
-        for value in named_detection.get("detection", {}).get("mac_suffixes", [])
+        for detection in model.get("detections", [])
+        for value in detection.get("mac_suffixes", [])
     ]
-    if suffixes:
-        return [f"AA:BB:CC:DD:EE:{suffix}" for suffix in suffixes]
+    if prefixes or suffixes:
+        prefix = prefixes[0] if prefixes else "AABB"
+        suffix = suffixes[0] if suffixes else "00"
+        address = (prefix + "000000000000")[:12 - len(suffix)] + suffix
+        return [":".join(address[index:index + 2] for index in range(0, 12, 2))]
     return [None, "AA:BB:CC:DD:EE:00"]
 
 
+def _mergeable_detection_objects(model: dict[str, Any]) -> list[dict[str, Any]]:
+    repeated: list[dict[str, Any]] = []
+    first_index_by_group: dict[
+        tuple[
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+            tuple[str, ...],
+        ],
+        int,
+    ] = {}
+    for index, detection in enumerate(model.get("detections", [])):
+        # Unioning conjunctions (or mixing them with OR rules) changes which
+        # combinations of name triggers match.
+        if detection.get("all_of"):
+            continue
+        group = (
+            tuple(
+                str(value).strip().casefold()
+                for value in detection.get("excluded_prefixes", [])
+            ),
+            tuple(
+                sorted(
+                    str(value).strip().upper()
+                    for value in detection.get("mac_prefixes", [])
+                )
+            ),
+            tuple(
+                sorted(
+                    str(value).strip().upper()
+                    for value in detection.get("mac_suffixes", [])
+                )
+            ),
+            tuple(
+                sorted(
+                    str(value).strip().upper()
+                    for value in detection.get("excluded_mac_suffixes", [])
+                )
+            ),
+            tuple(
+                str(value).strip().casefold()
+                for value in detection.get("marketing_names", [])
+            ),
+        )
+        first_index = first_index_by_group.setdefault(group, index)
+        if first_index != index:
+            repeated.append(
+                {
+                    "kind": "mergeable_detection_objects",
+                    "model_key": model["model_key"],
+                    "detection_indexes": [first_index, index],
+                }
+            )
+    return repeated
+
+
 def _find_model_reachability_error(catalog: PrinterCatalog, model: dict[str, Any]) -> dict[str, Any] | None:
+    if not model.get("detections"):
+        # Manual-only entries are validated by the catalog and have no BT match.
+        return None
     samples = _sample_names(model)
     addresses = _sample_addresses(model)
     blocking: dict[str, Any] | None = None
-    model_origins = set(model.get("origin_app_packages", []))
+    model_origins = set(model.get("origin_ids", []))
     for sample in samples:
         for address in addresses:
             matches = catalog.detect_model(sample, address=address)
@@ -84,7 +174,7 @@ def _find_model_reachability_error(catalog: PrinterCatalog, model: dict[str, Any
                             ],
                         }
                     for candidate in matches:
-                        candidate_origins = set(candidate.model.origin_app_packages)
+                        candidate_origins = set(candidate.model.origin_ids)
                         if (
                             candidate.model.model_key != model["model_key"]
                             and model_origins.intersection(candidate_origins)
@@ -128,43 +218,48 @@ def _find_unsupported_model_reachability_error(
     catalog: PrinterCatalog,
     model: dict[str, Any],
 ) -> dict[str, Any] | None:
+    if not model.get("detections"):
+        return None
     samples = _sample_names(model)
     addresses = _sample_addresses(model)
     blocking: dict[str, Any] | None = None
-    model_origins = set(model.get("origin_app_packages", []))
     for sample in samples:
         for address in addresses:
             matches = catalog.detect_model(sample, address=address)
             if len(matches) > 1:
                 if model["model_key"] in {candidate.model.model_key for candidate in matches}:
+                    ambiguity_group = model.get("detection_ambiguity_group")
+                    if ambiguity_group and all(
+                        candidate.model.detection_ambiguity_group == ambiguity_group
+                        for candidate in matches
+                    ):
+                        return None
                     for candidate in matches:
                         if not isinstance(candidate, SupportedModelMatch):
                             continue
-                        candidate_origins = set(candidate.model.origin_app_packages)
-                        if not model_origins or model_origins.intersection(candidate_origins):
-                            return {
-                                "kind": "unsupported_model_matches_supported_model",
-                                "model_key": model["model_key"],
-                                "sample_name": sample,
-                                "sample_address": address,
-                                "supported_model_key": candidate.model.model_key,
-                                "supported_profile_key": candidate.profile.profile_key,
-                            }
+                        return {
+                            "kind": "unsupported_model_matches_supported_model",
+                            "model_key": model["model_key"],
+                            "sample_name": sample,
+                            "sample_address": address,
+                            "supported_model_key": candidate.model.model_key,
+                            "supported_profile_key": candidate.profile.profile_key,
+                        }
                     return None
                 continue
             match = matches[0] if matches else None
             if isinstance(match, SupportedModelMatch):
-                supported_origins = set(match.model.origin_app_packages)
-                if not model_origins or model_origins.intersection(supported_origins):
-                    return {
-                        "kind": "unsupported_model_matches_supported_model",
-                        "model_key": model["model_key"],
-                        "sample_name": sample,
-                        "sample_address": address,
-                        "supported_model_key": match.model.model_key,
-                        "supported_profile_key": match.profile.profile_key,
-                    }
-                return None
+                # A known exact name may override an unsupported prefix while
+                # suffixed names still reach that prefix. Check all samples.
+                blocking = {
+                    "kind": "unsupported_model_matches_supported_model",
+                    "model_key": model["model_key"],
+                    "sample_name": sample,
+                    "sample_address": address,
+                    "supported_model_key": match.model.model_key,
+                    "supported_profile_key": match.profile.profile_key,
+                }
+                continue
             if not isinstance(match, UnsupportedModelMatch):
                 continue
             if match.model.model_key == model["model_key"]:
@@ -190,7 +285,7 @@ def _model_merge_key(model: dict[str, Any]) -> str:
         {
             key: value
             for key, value in model.items()
-            if key not in {"model_key", "marketing_name", "detections", "origin_app_packages"}
+            if key not in {"model_key", "marketing_names", "detections", "origin_ids"}
         },
         sort_keys=True,
     )
@@ -238,30 +333,31 @@ def generate_report(
     errors: list[dict[str, Any]] = []
     warnings: list[dict[str, Any]] = []
 
+    for model in [*models_raw, *unsupported_models_raw]:
+        errors.extend(_mergeable_detection_objects(model))
+
     for model in models_raw:
-        for named_detection in model.get("detections", []):
-            detection = named_detection.get("detection", {})
-            for field in ("prefixes", "exact_names"):
+        for detection in model.get("detections", []):
+            for field in (
+                "prefixes",
+                "exact_names",
+                "substrings",
+                "suffixes",
+                "excluded_prefixes",
+            ):
                 for trigger in detection.get(field, []):
                     if trigger != trigger.strip():
                         errors.append(
                             {
                                 "kind": "trigger_whitespace",
                                 "model_key": model["model_key"],
-                                "name": named_detection.get("name"),
+                                "marketing_names": detection.get("marketing_names", []),
                                 "field": field,
                                 "trigger": trigger,
                             }
                         )
 
     for model in unsupported_models_raw:
-        if not model.get("origin_app_packages"):
-            errors.append(
-                {
-                    "kind": "missing_unsupported_model_origin_app_packages",
-                    "model_key": model["model_key"],
-                }
-            )
         profile_key_prediction = model.get("profile_key_prediction")
         if profile_key_prediction is not None and (
             not isinstance(profile_key_prediction, str)
@@ -289,16 +385,21 @@ def generate_report(
                     "profile_key_prediction": profile_key_prediction,
                 }
             )
-        for named_detection in model.get("detections", []):
-            detection = named_detection.get("detection", {})
-            for field in ("prefixes", "exact_names"):
+        for detection in model.get("detections", []):
+            for field in (
+                "prefixes",
+                "exact_names",
+                "substrings",
+                "suffixes",
+                "excluded_prefixes",
+            ):
                 for trigger in detection.get(field, []):
                     if trigger != trigger.strip():
                         errors.append(
                             {
                                 "kind": "unsupported_trigger_whitespace",
                                 "model_key": model["model_key"],
-                                "name": named_detection.get("name"),
+                                "marketing_names": detection.get("marketing_names", []),
                                 "field": field,
                                 "trigger": trigger,
                             }
@@ -311,15 +412,6 @@ def generate_report(
                     "kind": "unknown_profile_reference",
                     "model_key": model["model_key"],
                     "profile_key": model["profile_key"],
-                }
-            )
-
-    for model in models_raw:
-        if not model.get("origin_app_packages"):
-            errors.append(
-                {
-                    "kind": "missing_model_origin_app_packages",
-                    "model_key": model["model_key"],
                 }
             )
 

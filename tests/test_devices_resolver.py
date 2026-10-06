@@ -259,7 +259,30 @@ class BluetoothDiscoveryAndConnectorTests(unittest.TestCase):
 class BluetoothEndpointResolverTests(unittest.TestCase):
     def setUp(self) -> None:
         reset_registry_cache()
-        self.resolver = BluetoothEndpointResolver(PrinterCatalog.load())
+        self.catalog = PrinterCatalog.load()
+        self.resolver = BluetoothEndpointResolver(self.catalog)
+
+    def test_display_keeps_single_manual_candidate_not_resolved_automatically(self) -> None:
+        endpoint = BluetoothEndpoint(
+            name="Ambiguous Printer",
+            address="AA:BB:CC:DD:EE:01",
+            transport=BluetoothEndpointTransport.BLE,
+        )
+        target = self.resolver.transport_target_from_endpoint(endpoint)
+        candidate = self.catalog.device_from_model(
+            "x6",
+            display_name=endpoint.name,
+            transport_target=target,
+        )
+
+        with patch.object(
+            self.catalog,
+            "detection_devices",
+            return_value=(candidate,),
+        ):
+            devices = self.resolver.devices_for_display([], [endpoint])
+
+        self.assertEqual(devices, [candidate])
 
     def test_resolves_raw_endpoints_without_transport_backend(self) -> None:
         classic = BluetoothEndpoint(
@@ -282,6 +305,55 @@ class BluetoothEndpointResolverTests(unittest.TestCase):
         self.assertIsInstance(device.transport_target, BluetoothTarget)
         self.assertIs(device.transport_target.classic_endpoint, classic)
         self.assertIs(device.transport_target.ble_endpoint, ble)
+
+    def test_raw_targets_merge_whitespace_variants_for_remove_models(self) -> None:
+        classic = BluetoothEndpoint(
+            name="MX02",
+            address="AA:BB:CC:DD:EE:01",
+            transport=BluetoothEndpointTransport.CLASSIC,
+        )
+        ble = BluetoothEndpoint(
+            name="MX 02",
+            address="UUID-1",
+            transport=BluetoothEndpointTransport.BLE,
+        )
+
+        targets = self.resolver.transport_targets_from_endpoints([classic, ble])
+
+        self.assertEqual(len(targets), 1)
+        self.assertEqual(targets[0].transport_target.transport_badge, "[classic+ble]")
+
+    def test_raw_targets_preserve_whitespace_for_preserve_models(self) -> None:
+        classic = BluetoothEndpoint(
+            name="S001",
+            address="AA:BB:CC:DD:EE:01",
+            transport=BluetoothEndpointTransport.CLASSIC,
+        )
+        ble = BluetoothEndpoint(
+            name="S 001",
+            address="UUID-1",
+            transport=BluetoothEndpointTransport.BLE,
+        )
+
+        targets = self.resolver.transport_targets_from_endpoints([classic, ble])
+
+        self.assertEqual(len(targets), 2)
+
+    def test_raw_targets_preserve_whitespace_for_unknown_models(self) -> None:
+        classic = BluetoothEndpoint(
+            name="Unknown Printer",
+            address="AA:BB:CC:DD:EE:01",
+            transport=BluetoothEndpointTransport.CLASSIC,
+        )
+        ble = BluetoothEndpoint(
+            name="UnknownPrinter",
+            address="UUID-1",
+            transport=BluetoothEndpointTransport.BLE,
+        )
+
+        targets = self.resolver.transport_targets_from_endpoints([classic, ble])
+
+        self.assertEqual(len(targets), 2)
 
 
 def _run(coro):

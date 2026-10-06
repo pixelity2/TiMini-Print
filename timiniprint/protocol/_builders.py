@@ -38,17 +38,13 @@ def _resolve_image_pipeline(
 def _validate_request(request: PrintJobRequest) -> None:
     request.raster_set.validate()
     behavior = get_protocol_behavior(request.protocol_family)
-    if behavior.supported_paper_modes_resolver is not None:
-        supported_paper_modes = behavior.supported_paper_modes_resolver(
-            request.protocol_variant
-        )
-    else:
-        supported_paper_modes = behavior.supported_paper_modes
+    supported_paper_modes = behavior.supported_paper_modes_for(request.protocol_variant)
     if request.paper_mode is not None and request.paper_mode not in supported_paper_modes:
         raise ValueError(
             f"{request.protocol_family.value} does not support paper mode {request.paper_mode.value}"
         )
-    supported_by_encoding = behavior.image_encoding_support.get(request.image_pipeline.encoding)
+    image_encoding_support = behavior.image_encoding_support_for(request.protocol_variant, request.paper_mode)
+    supported_by_encoding = image_encoding_support.get(request.image_pipeline.encoding)
     if supported_by_encoding is None:
         raise ValueError(
             f"{request.protocol_family.value} does not support image encoding "
@@ -56,7 +52,7 @@ def _validate_request(request: PrintJobRequest) -> None:
         )
     supported_formats = {
         pixel_format
-        for formats in behavior.image_encoding_support.values()
+        for formats in image_encoding_support.values()
         for pixel_format in formats
     }
     for pixel_format in request.image_pipeline.formats:
@@ -98,9 +94,13 @@ def _build_request(
     page_count: int = 1,
     page_flow: PageFlow = PageFlow.PAGED,
     runtime_capabilities: RuntimePrintCapabilities | None = None,
+    image_energy: int | None = None,
+    back_paper_num: int | None = None,
 ) -> PrintJobRequest:
     family = ProtocolFamily.from_value(protocol_family)
     request = PrintJobRequest(
+        image_energy=image_energy,
+        back_paper_num=back_paper_num,
         raster_set=raster_set,
         image_pipeline=_resolve_image_pipeline(family, image_pipeline),
         is_text=is_text,
@@ -434,8 +434,12 @@ def _build_job_model_from_raster_set(
     page_count: int = 1,
     page_flow: PageFlow = PageFlow.PAGED,
     runtime_capabilities: RuntimePrintCapabilities | None = None,
+    image_energy: int | None = None,
+    back_paper_num: int | None = None,
 ) -> tuple[bytes, tuple[ProtocolStep, ...]]:
     request = _build_request(
+        image_energy=image_energy,
+        back_paper_num=back_paper_num,
         raster_set=raster_set,
         is_text=is_text,
         speed=speed,

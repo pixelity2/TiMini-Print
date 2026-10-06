@@ -1,12 +1,20 @@
 from __future__ import annotations
 
 from ....raster import PixelFormat
-from ...encoding import pack_line, rle_encode_line
+from ..._prefixed_commands import (
+    blackening_cmd,
+    dev_state_cmd,
+    energy_cmd,
+    feed_paper_cmd,
+    print_mode_cmd,
+)
+from ...encoding import build_line_packets
 from ...family import ProtocolFamily
 from ...packet import make_packet
 from ...plan import ProtocolPlan
 from ...types import ImageEncoding, ImagePipelineConfig, PaperMode
 from ..base import PrintJobRequest, ProtocolBehavior
+from ..bitmap import build_esc_star_raster, pad_raster
 
 
 VARIANT_LINE_EIGHT = "line_eight"
@@ -14,35 +22,14 @@ VARIANT_ESC_STAR = "esc_star"
 VARIANT_ESC_STAR_EIGHT = "esc_star_eight"
 VARIANT_PROFESSIONAL = "professional"
 EIGHT_PAPER_MODES = (PaperMode.PLAIN, PaperMode.A4_SHEET)
+TINY_NOTIFY_PAUSE = bytes.fromhex("5178AE0101001070FF")
+TINY_NOTIFY_RESUME = bytes.fromhex("5178AE0101000000FF")
 
 
 def _speed(request: PrintJobRequest) -> int:
     if request.speed is None:
         raise ValueError(f"{request.protocol_family.value} requires speed defaults")
     return request.speed
-
-
-def _blackening_cmd(level: int, family: ProtocolFamily | str) -> bytes:
-    level = max(1, min(5, level))
-    return make_packet(0xA4, bytes([0x30 + level]), family)
-
-
-def _energy_cmd(energy: int, family: ProtocolFamily | str) -> bytes:
-    if energy <= 0:
-        return b""
-    return make_packet(0xAF, energy.to_bytes(2, "little"), family)
-
-
-def _print_mode_cmd(is_text: bool, family: ProtocolFamily | str) -> bytes:
-    return make_packet(0xBE, bytes([1 if is_text else 0]), family)
-
-
-def _speed_cmd(speed: int, family: ProtocolFamily | str) -> bytes:
-    return make_packet(0xBD, bytes([speed & 0xFF]), family)
-
-
-def _dev_state_cmd(family: ProtocolFamily | str) -> bytes:
-    return make_packet(0xA3, b"\x00", family)
 
 
 def _stop_print_cmd(family: ProtocolFamily | str) -> bytes:
@@ -62,47 +49,10 @@ def _supported_paper_modes(protocol_variant: str | None) -> tuple[PaperMode, ...
 
 
 def _left_padded_pixels(request: PrintJobRequest) -> tuple[list[int], int]:
-    raster = request.require_raster(PixelFormat.BW1)
-    pixels = list(raster.pixels)
-    padding = max(0, request.left_padding_pixels)
-    if padding == 0:
-        return pixels, raster.width
-
-    out: list[int] = []
-    for row in range(raster.height):
-        start = row * raster.width
-        out.extend([0] * padding)
-        out.extend(pixels[start : start + raster.width])
-    return out, raster.width + padding
-
-
-def _line_packets(
-    pixels: list[int],
-    width: int,
-    speed: int,
-    encoding: ImageEncoding,
-    lsb_first: bool,
-    family: ProtocolFamily | str,
-    periodic_speed: bool = True,
-) -> bytes:
-    height = len(pixels) // width
-    width_bytes = (width + 7) // 8
-    out = bytearray()
-    for row in range(height):
-        line = pixels[row * width : (row + 1) * width]
-        if encoding == ImageEncoding.TINY_RLE:
-            rle = rle_encode_line(line)
-            if len(rle) <= width_bytes:
-                out += make_packet(0xBF, bytes(rle), family)
-            else:
-                out += make_packet(0xA2, pack_line(line, lsb_first), family)
-        elif encoding == ImageEncoding.TINY_RAW:
-            out += make_packet(0xA2, pack_line(line, lsb_first), family)
-        else:
-            raise ValueError(f"Unsupported tiny image encoding: {encoding.value}")
-        if periodic_speed and (row + 1) % 200 == 0:
-            out += _speed_cmd(speed, family)
-    return bytes(out)
+    raster = pad_raster(
+        request.require_raster(PixelFormat.BW1), left=max(0, request.left_padding_pixels),
+    )
+    return list(raster.pixels), raster.width
 
 
 def _line_eight_tail_feed(request: PrintJobRequest) -> int:
@@ -123,24 +73,25 @@ def _build_line_eight_job(request: PrintJobRequest) -> bytes:
     pixels, width = _left_padded_pixels(request)
     speed = _speed(request)
     payload = bytearray()
-    payload += _blackening_cmd(request.blackening, request.protocol_family)
-    payload += _energy_cmd(request.energy, request.protocol_family)
-    payload += _print_mode_cmd(request.is_text, request.protocol_family)
-    payload += _speed_cmd(speed, request.protocol_family)
-    payload += _line_packets(
+    payload += blackening_cmd(request.blackening, request.protocol_family)
+    payload += energy_cmd(request.energy, request.protocol_family)
+    payload += print_mode_cmd(request.is_text, request.protocol_family)
+    payload += feed_paper_cmd(speed, request.protocol_family)
+    payload += build_line_packets(
         pixels=pixels,
         width=width,
         speed=speed,
-        encoding=request.image_pipeline.encoding,
+        image_encoding=request.image_pipeline.encoding,
         lsb_first=request.lsb_first,
-        family=request.protocol_family,
+        protocol_family=request.protocol_family,
+        line_feed_every=200,
     )
     if request.ends_media_page:
         payload += _paper_feed_check_black_cmd(
             _line_eight_tail_feed(request),
             request.protocol_family,
         )
-    payload += _dev_state_cmd(request.protocol_family)
+    payload += dev_state_cmd(request.protocol_family)
     return bytes(payload)
 
 
@@ -151,25 +102,25 @@ def _build_professional_raw_fallback_job(request: PrintJobRequest) -> bytes:
     speed = _speed(request)
     payload = bytearray()
     payload += _stop_print_cmd(request.protocol_family)
-    payload += _blackening_cmd(request.blackening, request.protocol_family)
-    payload += _energy_cmd(request.energy, request.protocol_family)
-    payload += _print_mode_cmd(request.is_text, request.protocol_family)
-    payload += _speed_cmd(speed, request.protocol_family)
-    payload += _line_packets(
+    payload += blackening_cmd(request.blackening, request.protocol_family)
+    payload += energy_cmd(request.energy, request.protocol_family)
+    payload += print_mode_cmd(request.is_text, request.protocol_family)
+    payload += feed_paper_cmd(speed, request.protocol_family)
+    payload += build_line_packets(
         pixels=pixels,
         width=width,
         speed=speed,
-        encoding=request.image_pipeline.encoding,
+        image_encoding=request.image_pipeline.encoding,
         lsb_first=request.lsb_first,
-        family=request.protocol_family,
-        periodic_speed=False,
+        protocol_family=request.protocol_family,
+        line_feed_every=0,
     )
     if request.ends_media_page:
         payload += _paper_feed_check_black_cmd(
             _line_eight_tail_feed(request),
             request.protocol_family,
         )
-    payload += _dev_state_cmd(request.protocol_family)
+    payload += dev_state_cmd(request.protocol_family)
     return bytes(payload)
 
 
@@ -179,38 +130,11 @@ def _esc_star_energy_byte(energy: int) -> int:
     return energy.to_bytes(max(1, (energy.bit_length() + 7) // 8), "big")[0]
 
 
-def _esc_star_mode_cmd(is_text: bool, family: ProtocolFamily | str) -> bytes:
-    return make_packet(
-        0xBE,
-        bytes([1 if is_text else 0]),
-        family,
-    )
-
-
-def _esc_star_dev_state_cmd(family: ProtocolFamily | str) -> bytes:
-    return make_packet(0xA3, b"\x00", family)
-
-
 def _esc_star_24dot_payload(request: PrintJobRequest) -> bytes:
-    raster = request.require_raster(PixelFormat.BW1)
-    width = raster.width
-    height = raster.height
-    band_count = (height + 23) // 24
-    pixels = list(raster.pixels)
-    out = bytearray()
-
-    for band in range(band_count):
-        out += bytes([0x1B, 0x2A, 0x21, width & 0xFF, (width >> 8) & 0xFF])
-        for x in range(width):
-            for stripe in range(3):
-                value = 0
-                for bit in range(8):
-                    y = (band * 24) + (stripe * 8) + bit
-                    if y < height and pixels[(y * width) + x]:
-                        value |= 1 << (7 - bit)
-                out.append(value)
-        out += bytes([0x1B, 0x4A, 0x00, 0x0A])
-    return bytes(out)
+    return build_esc_star_raster(
+        request.require_raster(PixelFormat.BW1),
+        band_trailer=b"\x1b\x4a\x00\x0a",
+    )
 
 
 def _build_esc_star_job(request: PrintJobRequest, *, eight: bool) -> bytes:
@@ -233,11 +157,11 @@ def _build_esc_star_job(request: PrintJobRequest, *, eight: bool) -> bytes:
     payload = bytearray()
     payload += b"\x1B\x40\x12\x23"
     payload.append(_esc_star_energy_byte(request.energy))
-    payload += _esc_star_mode_cmd(request.is_text, request.protocol_family)
+    payload += print_mode_cmd(request.is_text, request.protocol_family)
     payload += _esc_star_24dot_payload(request)
     if request.ends_media_page:
         payload += b"\x1B\x64" + bytes([final_feed & 0xFF])
-    payload += _esc_star_dev_state_cmd(request.protocol_family)
+    payload += dev_state_cmd(request.protocol_family)
     return bytes(payload)
 
 
@@ -260,7 +184,14 @@ def _build_variant_job(request: PrintJobRequest) -> ProtocolPlan | None:
     return ProtocolPlan.stream(payload)
 
 
+def print_controls(variant, encoding):
+    if variant in (VARIANT_ESC_STAR, VARIANT_ESC_STAR_EIGHT):
+        return ("energy", "text_mode")
+    return ("blackening", "text_mode")
+
+
 BEHAVIOR = ProtocolBehavior(
+    print_controls_resolver=print_controls,
     requires_speed=True,
     supported_protocol_variants=(
         VARIANT_LINE_EIGHT,

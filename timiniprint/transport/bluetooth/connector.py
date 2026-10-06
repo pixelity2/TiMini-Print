@@ -9,6 +9,7 @@ from ...devices import (
     bluetooth_connection_plan,
 )
 from ...devices.device import BluetoothEndpointTransport
+from ...devices.bluetooth_profiles import BleTransportProfile
 from ...protocol import ProtocolJob
 from .backend import SppBackend
 from .types import DeviceInfo, DeviceTransport
@@ -35,6 +36,13 @@ class BleakBluetoothConnection:
     def reporter(self) -> reporting.Reporter:
         return self._reporter
 
+    @property
+    def active_ble_profile(self) -> BleTransportProfile | None:
+        """Applied BLE configuration, or None when Classic/SPP connected."""
+        if self._backend.transport is DeviceTransport.BLE:
+            return self._device.ble_transport_profile
+        return None
+
     async def attach_runtime_controller(self, runtime_controller, *, timeout: float = 1.0) -> None:
         await self._backend.attach_runtime_controller(runtime_controller, timeout=timeout)
 
@@ -46,6 +54,9 @@ class BleakBluetoothConnection:
 
     def can_query_control_packet(self) -> bool:
         return self._backend.can_query_control_packet()
+
+    def can_wait_for_reply(self) -> bool:
+        return self._backend.can_wait_for_reply()
 
     def can_wait_for_notification(self) -> bool:
         return self._backend.can_wait_for_notification()
@@ -81,6 +92,21 @@ class BleakBluetoothConnection:
         required: bool = True,
     ) -> bytes | None:
         return await self._backend.wait_for_notification(
+            label,
+            match,
+            timeout=timeout,
+            required=required,
+        )
+
+    async def wait_for_reply(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        *,
+        timeout: float,
+        required: bool = True,
+    ) -> bytes | None:
+        return await self._backend.wait_for_reply(
             label,
             match,
             timeout=timeout,

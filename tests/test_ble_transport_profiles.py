@@ -37,13 +37,14 @@ class BleTransportProfileTests(unittest.TestCase):
                 "e7810a71-73ae-499d-8c15-faa9aef0c3f2",
                 "",
             ),
-            ProtocolFamily.ELEPH_HPRT_ESC: (180, 10, "", ""),
+            ProtocolFamily.TOPRINT_HPRT_ESC: (180, 10, "", ""),
             ProtocolFamily.ELEPH_TSPL: (
-                180,
-                10,
+                20,
+                30,
                 "000018f0-0000-1000-8000-00805f9b34fb",
                 "00002af1-0000-1000-8000-00805f9b34fb",
             ),
+            ProtocolFamily.TOPRINT_TSPL: (180, 10, "", ""),
             ProtocolFamily.INSTAPRINT_CORE: (180, 10, "", ""),
             ProtocolFamily.FUNNY_LX: (
                 100,
@@ -78,6 +79,14 @@ class BleTransportProfileTests(unittest.TestCase):
 
         v5c = get_ble_transport_profile(ProtocolFamily.V5C)
         self.assertTrue(v5c.flow_controlled_standard_write)
+
+    def test_tiny_profiles_enable_passive_buffer_flow_control(self) -> None:
+        for family in (ProtocolFamily.TINY, ProtocolFamily.TINY_PREFIXED):
+            with self.subTest(family=family.value):
+                profile = get_ble_transport_profile(family)
+                self.assertTrue(profile.prefer_generic_notify)
+                self.assertTrue(profile.flow_controlled_standard_write)
+                self.assertEqual(profile.flow_resume_timeout_s, 600.0)
 
     def test_unspecialized_families_keep_generic_transport_defaults(self) -> None:
         for family in (

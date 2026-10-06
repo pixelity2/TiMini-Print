@@ -15,7 +15,8 @@ from ..devices import BluetoothTarget, PrinterCatalog, PrinterDevice, SerialTarg
 from ..licensing import license_text
 from ..printing import DirectoryWatcher, PrintServer, install_system_printer_helper
 from ..printing.connected import connect_printer
-from ..printing.settings import PrintSettings
+from ..printing.errors import PrinterNotReadyError
+from ..printing.settings import ImageMode, PrintSettings
 from ..protocol import ImageEncoding
 from ..transport.bluetooth import BluetoothDiscovery, BleakBluetoothConnector
 from ..transport.bluetooth.types import DeviceTransport
@@ -51,6 +52,8 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--optimize-size", action="store_true", help="Auto-rotate landscape images 90 deg to maximize printed size on roll")
     parser.add_argument("--darkness", type=int, choices=range(1, 6), help="Print darkness (1-5)")
     parser.add_argument("--paper", metavar="KEY", help="Select an exact paper preset key supported by this printer model")
+    parser.add_argument("--image-mode", choices=[mode.value for mode in ImageMode],
+                        help="Image conversion (default: grayscale when available, otherwise atkinson)")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose debug logs (CLI only)")
     parser.set_defaults(trim_side_margins=True)
     parser.set_defaults(trim_top_bottom_margins=True)
@@ -72,19 +75,18 @@ def list_models() -> int:
     catalog = PrinterCatalog.load()
     for model in sorted(catalog.models, key=lambda model: model.model_key):
         names = ", ".join(model.names)
-        origin_apps = ", ".join(catalog.origin_app_names(model.origin_app_packages))
-        app_suffix = f" [app: {origin_apps}]" if origin_apps else ""
-        print(f"{model.model_key}: {names}{app_suffix}")
+        sources = ", ".join(catalog.origin_names(model.origin_ids))
+        print(f"{model.model_key}: {names} [source: {sources}]")
     return 0
 
 
 def _model_source_label(catalog: PrinterCatalog, device: PrinterDevice) -> str:
-    app_names = ", ".join(catalog.origin_app_names(device.origin_app_packages))
-    if not app_names and not device.model_key:
+    sources = ", ".join(catalog.origin_names(device.origin_ids))
+    if not sources and not device.model_key:
         return ""
-    source = app_names or "unknown app"
+    source = sources or "unknown source"
     model = device.model_key or "unknown model"
-    return f" [model: {model}; app: {source}]"
+    return f" [model: {model}; source: {source}]"
 
 
 def emit_update_warning(reporter: reporting.Reporter) -> None:
@@ -221,6 +223,7 @@ def create_print_settings(
     page_gap_mm: int = 5,
     paper_preset_key: Optional[str] = None,
     image_encoding_override: Optional[ImageEncoding] = None,
+    image_mode: ImageMode | None = None,
     debug_row_markers_interval: Optional[int] = None,
 ) -> PrintSettings:
     if debug_row_markers_interval is not None and debug_row_markers_interval <= 0:
@@ -237,6 +240,7 @@ def create_print_settings(
         page_gap_mm=page_gap_mm,
         paper_preset_key=paper_preset_key,
         image_encoding_override=image_encoding_override,
+        image_mode=image_mode,
         debug_row_markers_interval=debug_row_markers_interval,
     )
     if blackening is not None:
@@ -257,6 +261,7 @@ def create_print_settings_from_args(args: argparse.Namespace) -> PrintSettings:
         pdf_pages=_resolve_pdf_pages(args),
         page_gap_mm=_resolve_page_gap(args),
         paper_preset_key=_resolve_paper_preset_key(args),
+        image_mode=args.image_mode,
         debug_row_markers_interval=args.debug_row_markers,
     )
 
@@ -372,7 +377,7 @@ def _debug_resolved_device(
 ) -> None:
     runtime_settings = device.runtime_settings
     runtime_preset = None if runtime_settings is None else runtime_settings.preset
-    origin_app_packages = device.origin_app_packages
+    origin_ids = device.origin_ids
     reporter.debug(
         short="Device",
         detail=(
@@ -386,7 +391,7 @@ def _debug_resolved_device(
             f"runtime={getattr(runtime_settings, 'control_algorithm', None) or '<none>'} "
             f"runtime_preset={getattr(runtime_preset, 'key', None) or '<none>'} "
             f"model={device.model_key or '<none>'} "
-            f"origin_app_packages={','.join(origin_app_packages) or '<none>'} "
+            f"origin_ids={','.join(origin_ids) or '<none>'} "
             f"use_spp={device.profile.use_spp}"
         ),
     )
@@ -761,6 +766,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         if args.serial:
             return print_serial(args, reporter)
         return print_bluetooth(args, reporter)
+    except PrinterNotReadyError as exc:
+        reporter.warning(
+            reporting.WARNING_PRINTER_NOT_READY, reason=str(exc), detail=str(exc), exc=exc,
+            reasons=tuple(code.value for code in exc.reasons),
+        )
+        return 2
     except Exception as exc:
         reporter.error(detail=str(exc), exc=exc)
         return 2

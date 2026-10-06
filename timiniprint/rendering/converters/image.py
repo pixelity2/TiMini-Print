@@ -11,12 +11,15 @@ class ImageConverter(RasterConverter):
         trim_side_margins: bool = True,
         trim_top_bottom_margins: bool = True,
         rotate_90_clockwise: bool = False,
+        rotation_degrees: int = 0,
         optimize_size: bool = False,
     ) -> None:
+        if rotate_90_clockwise and rotation_degrees == 0:
+            rotation_degrees = 90
         super().__init__(
             trim_side_margins=trim_side_margins,
             trim_top_bottom_margins=trim_top_bottom_margins,
-            rotate_90_clockwise=rotate_90_clockwise,
+            rotation_degrees=rotation_degrees,
         )
         self._image_loader = image_loader or self.load_image
         self._optimize_size = optimize_size

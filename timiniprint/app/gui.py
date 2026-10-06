@@ -30,9 +30,10 @@ from ..devices import PrinterCatalog, PrinterDevice, ResolvedBluetoothTarget
 from ..licensing import license_text
 from ..printing import PrintServer, install_system_printer_helper
 from ..printing.connected import ConnectedPrinter, connect_printer
+from ..printing.errors import PrinterNotReadyError
 from ..printing.history import PrintHistory
 from ..printing.paper import default_paper_preset_for_device, paper_presets_for_device
-from ..printing.settings import PrintSettings
+from ..printing.settings import ImageMode, PrintSettings
 from ..rendering.converters.text import TextConverter
 from ..rendering.formats import normalized_width
 from ..transport.bluetooth import BleakBluetoothConnector, BluetoothDiscovery, BluetoothScanResult
@@ -162,6 +163,17 @@ class TiMiniPrintGUI(tk.Tk):
             value=AppSettings.read_int(self._config, "Printing", "darkness", fallback=5)
         )
         self.paper_var = tk.StringVar(value="")
+        self.image_mode_var = tk.StringVar()
+        self._explicit_image_mode: ImageMode | None = None
+        self._image_choice_map: dict[str, ImageMode] = {}
+        self._image_mode_labels = {
+            ImageMode.GRAYSCALE: "Grayscale",
+            ImageMode.ATKINSON: "Atkinson",
+            ImageMode.FLOYD_STEINBERG: "Floyd–Steinberg",
+            ImageMode.BAYER_4: "Bayer 4×4",
+            ImageMode.BAYER_8: "Bayer 8×8",
+            ImageMode.THRESHOLD: "Threshold",
+        }
         self.text_font_var = tk.StringVar()
         self.text_columns_var = tk.IntVar(value=35)
         self.text_wrap_var = tk.BooleanVar(value=True)
@@ -349,6 +361,12 @@ class TiMiniPrintGUI(tk.Tk):
         )
         self.paper_combo.grid(row=2, column=1, sticky="w", **padding)
         self.paper_combo.bind("<<ComboboxSelected>>", self._on_paper_selection_changed)
+        ttk.Label(options_frame, text="Dithering:").grid(row=3, column=0, sticky="w", **padding)
+        self.image_mode_combo = ttk.Combobox(
+            options_frame, textvariable=self.image_mode_var, state="readonly",
+        )
+        self.image_mode_combo.grid(row=3, column=1, sticky="ew", **padding)
+        self.image_mode_combo.bind("<<ComboboxSelected>>", self._on_image_mode_selected)
 
         server_frame = ttk.Frame(options_frame)
         server_frame.grid(row=4, column=0, columnspan=3, sticky="ew", **padding)
@@ -365,7 +383,6 @@ class TiMiniPrintGUI(tk.Tk):
             command=self._install_system_printer_clicked,
         )
         self.install_printer_button.pack(side="left")
-
         options_frame.columnconfigure(1, weight=1)
 
         self.text_frame = ttk.LabelFrame(self, text="Txt Options")
@@ -723,10 +740,10 @@ class TiMiniPrintGUI(tk.Tk):
         return f"{item.address}{source}{transport}{status}"
 
     def _device_source_label(self, device) -> str:
-        app_names = ", ".join(self.catalog.origin_app_names(device.origin_app_packages))
-        if not app_names and not device.model_key:
+        sources = ", ".join(self.catalog.origin_names(device.origin_ids))
+        if not sources and not device.model_key:
             return ""
-        source = app_names or "unknown app"
+        source = sources or "unknown source"
         model = device.model_key or "unknown model"
         return f" [{source}: {model}]"
 
@@ -779,6 +796,12 @@ class TiMiniPrintGUI(tk.Tk):
         self.reporter.warning(key, detail=detail, **ctx)
 
     def _queue_error(self, key: str, detail=None, exc=None, **ctx) -> None:
+        if isinstance(exc, PrinterNotReadyError):
+            self.reporter.warning(
+                reporting.WARNING_PRINTER_NOT_READY, reason=str(exc), detail=str(exc), exc=exc,
+                reasons=tuple(code.value for code in exc.reasons),
+            )
+            return
         self.reporter.error(key, detail=detail, exc=exc, **ctx)
 
     def scan(self) -> None:
@@ -826,7 +849,7 @@ class TiMiniPrintGUI(tk.Tk):
             try:
                 self.connected_printer = fut.result()
                 self._queue_status(reporting.STATUS_CONNECT_DONE)
-                self.queue.put(("connected", device))
+                self.queue.put(("connected", self.connected_printer.printer_device()))
             except Exception as exc:
                 self._queue_error(reporting.ERROR_CONNECT_FAILED, detail=str(exc), exc=exc)
                 self.queue.put(("connecting", False))
@@ -1087,6 +1110,7 @@ class TiMiniPrintGUI(tk.Tk):
     def _on_paper_selection_changed(self, _event=None) -> None:
         device = self.connected_device or self._effective_selected_device()
         self._configure_text_columns(device, reset=False)
+        self._refresh_image_options()
 
     def _on_show_unknown_devices_changed(self) -> None:
         self._refresh_device_list()
@@ -1200,10 +1224,9 @@ class TiMiniPrintGUI(tk.Tk):
     def _build_manual_model_choice_map(self) -> dict[str, str]:
         choices: dict[str, str] = {}
         for model in sorted(self.catalog.models, key=lambda item: item.model_key):
-            app_names = ", ".join(self.catalog.origin_app_names(model.origin_app_packages))
+            sources = ", ".join(self.catalog.origin_names(model.origin_ids))
             names = ", ".join(model.names[:3])
-            suffix = f" [{app_names}]" if app_names else ""
-            choices[f"{model.model_key} - {names}{suffix}"] = model.model_key
+            choices[f"{model.model_key} - {names} [{sources}]"] = model.model_key
         return choices
 
     @staticmethod
@@ -1257,7 +1280,25 @@ class TiMiniPrintGUI(tk.Tk):
             self.paper_var.set("")
             self.paper_label.grid_remove()
             self.paper_combo.grid_remove()
+        self._refresh_image_options()
         self._refresh_min_height()
+
+    def _on_image_mode_selected(self, _event=None) -> None:
+        self._explicit_image_mode = self._image_choice_map.get(self.image_mode_var.get())
+        self._refresh_image_options()
+
+    def _refresh_image_options(self) -> None:
+        device = self.connected_device or self._effective_selected_device()
+        capabilities = self.connected_printer.print_capabilities() if self.connected_printer else None
+        settings = PrintSettings(paper_preset_key=self._selected_paper_key())
+        modes = settings.available_image_modes(device, runtime_capabilities=capabilities) if device else ()
+        if modes and self._explicit_image_mode not in modes:
+            self._explicit_image_mode = None
+        mode = self._explicit_image_mode or (modes[0] if modes else None)
+        self._image_choice_map = {self._image_mode_labels[value]: value for value in modes}
+        self.image_mode_combo["values"] = list(self._image_choice_map)
+        self.image_mode_var.set(self._image_mode_labels[mode] if mode in modes else "")
+        self._set_widget_state(self.image_mode_combo, self.connected_device is not None and len(modes) > 1)
 
     def _build_settings(self) -> PrintSettings:
         path = ""
@@ -1275,6 +1316,7 @@ class TiMiniPrintGUI(tk.Tk):
             except (ValueError, TypeError):
                 page_gap_mm = 0
         return PrintSettings(
+            image_mode=self._image_choice_map.get(self.image_mode_var.get()),
             text_mode=self.text_mode_var.get(),
             rotate_90_clockwise=self.rotate_90_var.get(),
             optimize_image_size=self.optimize_size_var.get(),
@@ -1367,11 +1409,12 @@ class TiMiniPrintGUI(tk.Tk):
         self._schedule_paper_motion()
 
     def _stop_paper_motion(self, *_args) -> None:
+        was_active = self._paper_motion_action is not None
         self._paper_motion_action = None
         if self._paper_motion_job is not None:
             self.after_cancel(self._paper_motion_job)
             self._paper_motion_job = None
-        if not self._paper_motion_busy:
+        if was_active and not self._paper_motion_busy:
             self._restore_status_after_paper_motion()
 
     def _send_paper_motion(self, action: str) -> None:
@@ -1380,8 +1423,8 @@ class TiMiniPrintGUI(tk.Tk):
         connected_device = self.connected_device
         connected = self.connected_printer
         if not connected_device or connected is None:
-            self._queue_error(reporting.ERROR_PROFILE_NOT_DETECTED)
             self._stop_paper_motion()
+            self._queue_error(reporting.ERROR_PROFILE_NOT_DETECTED)
             return
         self._paper_motion_busy = True
 
@@ -1400,8 +1443,8 @@ class TiMiniPrintGUI(tk.Tk):
                 if not self._paper_motion_action:
                     self._restore_status_after_paper_motion()
             except Exception as exc:
-                self._queue_error(reporting.ERROR_PAPER_MOTION_FAILED, detail=str(exc), exc=exc)
                 self._stop_paper_motion()
+                self._queue_error(reporting.ERROR_PAPER_MOTION_FAILED, detail=str(exc), exc=exc)
 
         self.ble_loop.submit(run(), callback=done)
 

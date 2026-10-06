@@ -1,15 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from io import BytesIO
 from typing import Callable, Optional
 
-from PIL import Image
+from PIL import Image, ImageOps
 
 from ..devices.device import PrinterDevice
 from ..protocol import ImagePipelineConfig, PageFlow
-from ..protocol.job import PrinterProtocol
 from ..protocol.runtime import RuntimePrintCapabilities
-from ..raster import DitherMode, RasterSet
+from ..raster import DitherMode, PixelFormat, RasterSet
 from ..rendering.converters import Page
 from ..rendering.converters.base import ImageLoader, PageSource
 from ..rendering.converters.image import ImageConverter
@@ -17,8 +17,8 @@ from ..rendering.converters.pdf import PdfConverter, PdfRenderer
 from ..rendering.converters.text import TextConverter
 from ..rendering.formats import document_kind, mm_to_px
 from ..rendering.renderer import PrintImageRenderer
-from .paper import ResolvedPaper, resolve_paper
-from .settings import PrintSettings, resolve_gray_preprocessing
+from .paper import ResolvedPaper, _plan_paper_layout, resolve_paper
+from .settings import ImageMode, PrintSettings, resolve_gray_preprocessing
 
 TextFontResolver = Callable[[Optional[str]], Optional[str]]
 TextLoader = Callable[[str], str]
@@ -173,6 +173,62 @@ class DocumentRenderer:
             page_number=page.index + 1,
         )
 
+    def preview_source_page(
+        self,
+        document: RenderDocument,
+        page_index: int = 0,
+        *,
+        target_width: int,
+        target_height: int | None = None,
+    ) -> PreviewPage:
+        """Render a document page for viewing, without printer transforms."""
+        if page_index < 0:
+            raise IndexError(f"Document page out of range: {page_index + 1}")
+        width = max(1, int(target_width))
+        height = None if target_height is None else max(1, int(target_height))
+        kind = self._document_kind(document)
+        if kind == "image":
+            if page_index != 0:
+                raise IndexError(f"Document page out of range: {page_index + 1}")
+            source = ImageConverter(
+                image_loader=self.image_loader,
+                trim_side_margins=False,
+                trim_top_bottom_margins=False,
+            ).open(document.source, width)
+        elif kind == "pdf":
+            source = PdfConverter(
+                trim_side_margins=False,
+                trim_top_bottom_margins=False,
+                render_dpi=144,
+                pdf_renderer=self.pdf_renderer,
+            ).open(document.source, width)
+        elif kind == "text":
+            source = TextConverter(
+                font_path=self.text_font_resolver(None),
+                page_height_to_width=(
+                    None if height is None else height / width
+                ),
+            ).open_text(self._text_content(document), width)
+        else:
+            raise ValueError("Supported file formats: png, jpg, jpeg, gif, bmp, webp, pdf, txt")
+
+        with source:
+            if page_index >= source.page_count:
+                raise IndexError(f"Document page out of range: {page_index + 1}")
+            image = source.page(page_index).image.copy()
+            page_count = source.source_page_count
+        if height is not None and image.height > height:
+            image.thumbnail((width, height), Image.Resampling.LANCZOS)
+        return PreviewPage(
+            png=_color_png(image),
+            width=image.width,
+            height=image.height,
+            raster_width=image.width,
+            raster_height=image.height,
+            page_count=page_count,
+            page_number=page_index + 1,
+        )
+
     def print_page(
         self,
         plan: DocumentPlan,
@@ -218,14 +274,42 @@ class DocumentRenderer:
             return self._apply_paper_layout(source.page(page.index), paper)
 
     def _apply_paper_layout(self, page: Page, paper: ResolvedPaper) -> Page:
-        if paper.left_padding_px or paper.paper_width_px <= page.image.width:
+        image = page.image
+        if paper.render_height_scale != 1.0:
+            image = image.resize(
+                (image.width, max(1, int(image.height * paper.render_height_scale))),
+                Image.Resampling.LANCZOS,
+            )
+        if paper.render_height_px is not None and image.height > paper.render_height_px:
+            width = max(1, round(image.width * paper.render_height_px / image.height))
+            image = image.resize(
+                (width, paper.render_height_px),
+                Image.Resampling.LANCZOS,
+            )
+        layout = _plan_paper_layout(
+            paper,
+            content_width=image.width,
+            content_height=image.height,
+            minimum_width=(
+                paper.render_width_px if paper.left_padding_px else paper.paper_width_px
+            ),
+            content_box_height=paper.render_height_px,
+            content_label="Rendered page",
+        )
+        if (
+            image is page.image
+            and (layout.width, layout.height) == image.size
+            and not paper.mirror_horizontal
+        ):
             return page
         canvas = Image.new(
-            page.image.mode,
-            (paper.paper_width_px, page.image.height),
-            _white_for_mode(page.image.mode),
+            image.mode,
+            (layout.width, layout.height),
+            _white_for_mode(image.mode),
         )
-        canvas.paste(page.image, ((paper.paper_width_px - page.image.width) // 2, 0))
+        canvas.paste(image, (layout.left_padding, layout.top_padding))
+        if paper.mirror_horizontal:
+            canvas = ImageOps.mirror(canvas)
         return Page(canvas, dither=page.dither, is_text=page.is_text)
 
     def _open_source(
@@ -235,21 +319,31 @@ class DocumentRenderer:
         device: PrinterDevice,
         settings: PrintSettings,
     ) -> PageSource:
-        width = resolve_paper(device, settings).render_width_px
+        paper = resolve_paper(device, settings)
+        width = paper.render_width_px
+        rotation_degrees = (
+            paper.rotation_degrees
+            + (90 if settings.rotate_90_clockwise else 0)
+        ) % 360
         if kind == "text":
+            page_height_to_width = (
+                paper.render_height_px / paper.render_width_px
+                if paper.render_height_px is not None
+                else self.text_page_height_to_width
+            )
             return TextConverter(
                 font_path=self.text_font_resolver(settings.text_font),
                 columns=settings.text_columns,
                 wrap_lines=settings.text_wrap,
-                page_height_to_width=self.text_page_height_to_width,
-                rotate_90_clockwise=settings.rotate_90_clockwise,
+                page_height_to_width=page_height_to_width,
+                rotation_degrees=rotation_degrees,
             ).open_text(self._text_content(document), width)
         if kind == "image":
             return ImageConverter(
                 image_loader=self.image_loader,
                 trim_side_margins=settings.trim_side_margins,
                 trim_top_bottom_margins=settings.trim_top_bottom_margins,
-                rotate_90_clockwise=settings.rotate_90_clockwise,
+                rotation_degrees=rotation_degrees,
                 optimize_size=settings.optimize_image_size,
             ).open(document.source, width)
         if kind == "pdf":
@@ -259,7 +353,7 @@ class DocumentRenderer:
                 trim_side_margins=settings.trim_side_margins,
                 trim_top_bottom_margins=settings.trim_top_bottom_margins,
                 pdf_renderer=self.pdf_renderer,
-                rotate_90_clockwise=settings.rotate_90_clockwise,
+                rotation_degrees=rotation_degrees,
             ).open(document.source, width)
         raise ValueError("Supported file formats: png, jpg, jpeg, gif, bmp, webp, pdf, txt")
 
@@ -271,9 +365,8 @@ class DocumentRenderer:
         *,
         runtime_capabilities: RuntimePrintCapabilities | None = None,
     ) -> tuple[ImagePipelineConfig, DitherMode, bool, float | None]:
-        pipeline = PrinterProtocol(device).resolve_image_pipeline(
-            image_encoding_override=settings.image_encoding_override,
-            pixel_format_override=settings.pixel_format_override,
+        pipeline = settings.resolve_image_pipeline(
+            device,
             runtime_capabilities=runtime_capabilities,
         )
         gamma_handle, gamma_value = resolve_gray_preprocessing(
@@ -281,9 +374,15 @@ class DocumentRenderer:
             device.protocol_family,
             pipeline.encoding,
         )
+        paper_dither = resolve_paper(device, settings).dither_mode
+        dither_mode = (
+            paper_dither
+            if paper_dither is not None and settings.image_mode is None
+            else ImageMode(settings.image_mode or ImageMode.ATKINSON).dither_mode
+        )
         return (
             pipeline,
-            settings.dither_mode if page.dither else DitherMode.NONE,
+            dither_mode if page.dither and pipeline.default_format is PixelFormat.BW1 else DitherMode.NONE,
             gamma_handle,
             gamma_value,
         )
@@ -312,3 +411,9 @@ def _white_for_mode(mode: str) -> str | int | tuple[int, ...]:
     if mode == "RGBA":
         return (255, 255, 255, 255)
     return "white"
+
+
+def _color_png(image: Image.Image) -> bytes:
+    output = BytesIO()
+    image.save(output, format="PNG")
+    return output.getvalue()

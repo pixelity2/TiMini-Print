@@ -18,8 +18,19 @@ class RuntimeConnectionSession:
             return
         await attach_runtime_controller(runtime_controller, timeout=timeout)
 
+    def report_status(self, message: str) -> None:
+        self._reporter.status(short=message)
+
     def report_debug(self, message: str) -> None:
         self._reporter.debug(short="Runtime", detail=message)
+
+    def can_observe_replies(self) -> bool:
+        """Whether the connection can deliver received bytes to an attached controller."""
+        return callable(getattr(self._connection, "attach_runtime_controller", None))
+
+    def can_observe_control_notifications(self) -> bool:
+        capability = getattr(self._connection, "can_observe_control_notifications", None)
+        return bool(capability()) if callable(capability) else False
 
     def report_warning(self, *, short: str, detail: str) -> None:
         self._reporter.warning(short=short, detail=detail)
@@ -47,6 +58,12 @@ class RuntimeConnectionSession:
         can_wait_for_notification = getattr(self._connection, "can_wait_for_notification", None)
         if callable(can_wait_for_notification):
             return bool(can_wait_for_notification())
+        return False
+
+    def can_wait_for_reply(self) -> bool:
+        can_wait_for_reply = getattr(self._connection, "can_wait_for_reply", None)
+        if callable(can_wait_for_reply):
+            return bool(can_wait_for_reply())
         return False
 
     def can_send_control_packet_wait_notification(self) -> bool:
@@ -103,6 +120,26 @@ class RuntimeConnectionSession:
                 raise RuntimeError("Connection does not support BLE notification waits")
             return None
         return await wait_for_notification(
+            label,
+            match,
+            timeout=timeout,
+            required=required,
+        )
+
+    async def wait_for_reply(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        *,
+        timeout: float,
+        required: bool = True,
+    ) -> bytes | None:
+        wait_for_reply = getattr(self._connection, "wait_for_reply", None)
+        if not callable(wait_for_reply):
+            if required:
+                raise RuntimeError("Connection does not support passive protocol reply waits")
+            return None
+        return await wait_for_reply(
             label,
             match,
             timeout=timeout,

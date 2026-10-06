@@ -23,8 +23,8 @@ from .device import (
 from .model_codec import model_from_json
 from .profiles import (
     DetectionNormalizer,
+    ModelDetection,
     ModelMatch,
-    NamedModelDetection,
     PaperPreset,
     PrinterProfile,
     RuntimePreset,
@@ -38,7 +38,7 @@ from .profiles import (
 PROFILE_DATA_PATH = Path(__file__).resolve().parent.parent / "data" / "printer_profiles.json"
 MODEL_DATA_PATH = PROFILE_DATA_PATH.with_name("printer_models.json")
 UNSUPPORTED_MODEL_DATA_PATH = PROFILE_DATA_PATH.with_name("printer_models_unsupported.json")
-ORIGIN_APP_DATA_PATH = PROFILE_DATA_PATH.with_name("origin_apps.json")
+ORIGIN_DATA_PATH = PROFILE_DATA_PATH.with_name("origins.json")
 PAPER_PRESET_DATA_PATH = PROFILE_DATA_PATH.with_name("printer_paper_presets.json")
 _UNSET = object()
 
@@ -53,7 +53,7 @@ class PrinterCatalog:
         profiles: Iterable[PrinterProfile],
         models: Iterable[SupportedPrinterModel],
         unsupported_models: Iterable[UnsupportedPrinterModel] = (),
-        origin_app_names: Mapping[str, str] | None = None,
+        origin_names: Mapping[str, str] | None = None,
     ) -> None:
         self._profiles = list(profiles)
         self._models = sorted(
@@ -68,11 +68,11 @@ class PrinterCatalog:
         )
         self._profile_by_key = {profile.profile_key: profile for profile in self._profiles}
         self._model_by_key = {model.model_key: model for model in self._models}
-        self._models_by_detection_name = self._index_models_by_detection_name(self._models)
+        self._models_by_public_name = self._index_models_by_public_name(self._models)
         self._unsupported_model_by_key = {
             model.model_key: model for model in self._unsupported_models
         }
-        self._origin_app_names = dict(origin_app_names or {})
+        self._origin_names = dict(origin_names or {})
         self._supported_detection_entries = self._sorted_detection_entries(self._models)
         self._unsupported_detection_entries = self._sorted_detection_entries(
             self._unsupported_models
@@ -84,24 +84,42 @@ class PrinterCatalog:
         self._validate_unsupported_model_keys()
         self._validate_model_references()
         self._validate_implemented_protocols()
-        self._validate_origin_app_names()
+        self._validate_origin_names()
 
     @staticmethod
     def _detection_specificity(model: SupportedPrinterModel | UnsupportedPrinterModel) -> tuple[int, int]:
         triggers: list[str] = []
-        for named_detection in model.detections:
-            detection = named_detection.detection
-            triggers.extend(detection.exact_names)
-            triggers.extend(detection.prefixes)
+        for detection in model.detections:
+            triggers.extend(
+                DetectionNormalizer.normalize_name(value)
+                for value in detection.exact_names
+            )
+            triggers.extend(
+                DetectionNormalizer.normalize_name(value)
+                for value in detection.prefixes
+            )
+            triggers.extend(
+                DetectionNormalizer.normalize_name(value)
+                for value in (*detection.substrings, *detection.suffixes)
+            )
             triggers.extend(detection.mac_suffixes)
+            triggers.extend(detection.mac_prefixes)
+            triggers.extend(detection.excluded_mac_suffixes)
         max_trigger_length = max((len(trigger) for trigger in triggers), default=0)
         return (max_trigger_length, len(triggers))
 
     @staticmethod
-    def _named_detection_specificity(detection: NamedModelDetection) -> tuple[int, int, int, int, int, int]:
+    def _rule_specificity(
+        detection: ModelDetection,
+    ) -> tuple[int, int, int, int, int, int]:
         name_triggers = [
-            *detection.detection.exact_names,
-            *detection.detection.prefixes,
+            DetectionNormalizer.normalize_name(value)
+            for value in (
+                *detection.exact_names,
+                *detection.prefixes,
+                *detection.substrings,
+                *detection.suffixes,
+            )
         ]
         trigger_lengths = [
             len(trigger[:-1]) if trigger.endswith(("-", "_")) else len(trigger)
@@ -115,77 +133,38 @@ class PrinterCatalog:
         )
         return (
             max_trigger_length,
-            int(bool(detection.detection.mac_suffixes)),
-            int(bool(detection.detection.exact_names)),
+            int(bool(
+                detection.mac_prefixes
+                or detection.mac_suffixes
+                or detection.excluded_mac_suffixes
+            )),
+            int(bool(detection.exact_names)),
             max_raw_length,
             uppercase_score,
             len(name_triggers),
         )
 
     @staticmethod
-    def _trigger_specificity(
-        trigger: str,
-        *,
-        exact: bool,
-        has_mac_suffix: bool,
-    ) -> tuple[int, int, int, int, int]:
-        trigger_length = len(trigger[:-1]) if trigger.endswith(("-", "_")) else len(trigger)
-        return (
-            trigger_length,
-            int(has_mac_suffix),
-            int(exact),
-            len(trigger),
-            sum(1 for char in trigger if char.isupper()),
-        )
-
-    @classmethod
     def _matched_detection_specificity(
-        cls,
-        detection: NamedModelDetection,
+        model: SupportedPrinterModel | UnsupportedPrinterModel,
+        detection: ModelDetection,
         device_name: str,
         address: Optional[str],
         *,
         case_sensitive: bool,
     ) -> tuple[int, int, int, int, int] | None:
-        model_detection = detection.detection
-        has_mac_suffix = bool(model_detection.mac_suffixes)
-        if has_mac_suffix:
-            if not address or not DetectionNormalizer.is_mac_like_address(address):
-                return None
-            normalized = DetectionNormalizer.normalize_mac_candidate(address)
-            if not any(normalized.endswith(suffix) for suffix in model_detection.mac_suffixes):
-                return None
-
-        normalized_name = DetectionNormalizer.normalize_name(device_name)
-        folded_name = DetectionNormalizer.fold_name(device_name)
-        matched: list[tuple[int, int, int, int, int]] = []
-        for exact_name in model_detection.exact_names:
-            candidate = exact_name if case_sensitive else DetectionNormalizer.fold_name(exact_name)
-            if (normalized_name if case_sensitive else folded_name) == candidate:
-                matched.append(
-                    cls._trigger_specificity(
-                        exact_name,
-                        exact=True,
-                        has_mac_suffix=has_mac_suffix,
-                    )
-                )
-        for prefix in model_detection.prefixes:
-            candidate = prefix if case_sensitive else DetectionNormalizer.fold_name(prefix)
-            if (normalized_name if case_sensitive else folded_name).startswith(candidate):
-                matched.append(
-                    cls._trigger_specificity(
-                        prefix,
-                        exact=False,
-                        has_mac_suffix=has_mac_suffix,
-                    )
-                )
-        return max(matched, default=None)
+        return detection.matched_specificity(
+            device_name,
+            address,
+            case_sensitive=case_sensitive,
+            whitespace_mode=model.whitespace_mode,
+        )
 
     @classmethod
     def _sorted_detection_entries(
         cls,
         models: Iterable[SupportedPrinterModel] | Iterable[UnsupportedPrinterModel],
-    ) -> list[tuple[SupportedPrinterModel | UnsupportedPrinterModel, NamedModelDetection]]:
+    ) -> list[tuple[SupportedPrinterModel | UnsupportedPrinterModel, ModelDetection]]:
         entries = [
             (model, detection)
             for model in models
@@ -193,18 +172,18 @@ class PrinterCatalog:
         ]
         return sorted(
             entries,
-            key=lambda entry: cls._named_detection_specificity(entry[1]),
+            key=lambda entry: cls._rule_specificity(entry[1]),
             reverse=True,
         )
 
     @staticmethod
-    def _index_models_by_detection_name(
+    def _index_models_by_public_name(
         models: Iterable[SupportedPrinterModel],
     ) -> dict[str, tuple[SupportedPrinterModel, ...]]:
         indexed: dict[str, list[SupportedPrinterModel]] = {}
         for model in models:
-            for detection in model.detections:
-                name = detection.normalized_name
+            for public_name in model.names:
+                name = DetectionNormalizer.fold_name(public_name)
                 entries = indexed.setdefault(name, [])
                 if model not in entries:
                     entries.append(model)
@@ -220,7 +199,7 @@ class PrinterCatalog:
         model_path: Path = MODEL_DATA_PATH,
         unsupported_model_path: Path = UNSUPPORTED_MODEL_DATA_PATH,
         paper_preset_path: Path = PAPER_PRESET_DATA_PATH,
-        origin_app_path: Path | None = ORIGIN_APP_DATA_PATH,
+        origin_path: Path | None = ORIGIN_DATA_PATH,
     ) -> "PrinterCatalog":
         """Load the shared catalog instance from JSON profile and model files."""
         cache_key = (
@@ -228,7 +207,7 @@ class PrinterCatalog:
             model_path,
             unsupported_model_path,
             paper_preset_path,
-            origin_app_path,
+            origin_path,
         )
         cached = cls._cache.get(cache_key)
         if cached is not None:
@@ -237,10 +216,10 @@ class PrinterCatalog:
         models_raw = json.loads(model_path.read_text(encoding="utf-8"))
         unsupported_models_raw = json.loads(unsupported_model_path.read_text(encoding="utf-8"))
         paper_presets_raw = json.loads(paper_preset_path.read_text(encoding="utf-8"))
-        origin_app_names_raw = (
+        origin_names_raw = (
             {}
-            if origin_app_path is None
-            else json.loads(origin_app_path.read_text(encoding="utf-8"))
+            if origin_path is None
+            else json.loads(origin_path.read_text(encoding="utf-8"))
         )
         if not isinstance(profiles_raw, list):
             raise ValueError("Profile file must contain a JSON list")
@@ -250,8 +229,8 @@ class PrinterCatalog:
             raise ValueError("Unsupported model file must contain a JSON list")
         if not isinstance(paper_presets_raw, dict):
             raise ValueError("Paper preset file must contain a JSON object")
-        if not isinstance(origin_app_names_raw, dict):
-            raise ValueError("Origin app file must contain a JSON object")
+        if not isinstance(origin_names_raw, dict):
+            raise ValueError("Origin file must contain a JSON object")
         paper_presets = cls._load_paper_presets(paper_presets_raw)
         profiles = [
             model_from_json(
@@ -265,15 +244,15 @@ class PrinterCatalog:
             model_from_json(UnsupportedPrinterModel, entry)
             for entry in unsupported_models_raw
         ]
-        origin_app_names = {
-            str(package): str(name)
-            for package, name in origin_app_names_raw.items()
+        origin_names = {
+            str(origin_id): str(name)
+            for origin_id, name in origin_names_raw.items()
         }
         catalog = cls(
             profiles,
             models,
             unsupported_models,
-            origin_app_names,
+            origin_names,
         )
         cls._cache[cache_key] = catalog
         return catalog
@@ -421,18 +400,18 @@ class PrinterCatalog:
                 f"protocol family {protocol_family.value}"
             )
 
-    def _validate_origin_app_names(self) -> None:
-        if not self._origin_app_names:
+    def _validate_origin_names(self) -> None:
+        if not self._origin_names:
             return
-        known_packages = {
-            package
+        known_ids = {
+            origin_id
             for model in [*self._models, *self._unsupported_models]
-            for package in model.origin_app_packages
+            for origin_id in model.origin_ids
         }
-        missing = sorted(known_packages - set(self._origin_app_names))
+        missing = sorted(known_ids - set(self._origin_names))
         if missing:
             raise ValueError(
-                "Origin app names are missing packages: "
+                "Origin names are missing IDs: "
                 + ", ".join(missing)
             )
 
@@ -470,11 +449,7 @@ class PrinterCatalog:
     @staticmethod
     def _profile_supported_paper_modes(profile: PrinterProfile):
         behavior = get_protocol_behavior(profile.protocol_default.type)
-        if behavior.supported_paper_modes_resolver is not None:
-            return behavior.supported_paper_modes_resolver(
-                profile.protocol_default.packets_type
-            )
-        return behavior.supported_paper_modes
+        return behavior.supported_paper_modes_for(profile.protocol_default.packets_type)
 
     @property
     def profiles(self) -> List[PrinterProfile]:
@@ -509,21 +484,17 @@ class PrinterCatalog:
 
         This is catalog-level detection only; it does not scan hardware.
         More specific unsupported metadata can prevent a broad supported prefix
-        from stealing an unrelated model. When supported and unsupported matches
-        have the same specificity, supported wins. If multiple supported candidates
-        tie, this returns ``None`` so callers
-        can ask the user to choose the source app/model explicitly.
+        from stealing an unrelated model. At equal specificity, supported normally
+        wins; an explicit shared ambiguity group keeps both candidates. Any
+        ambiguous result returns ``None`` so callers can ask the user to choose the
+        source/model explicitly.
         """
-        supported = [
-            match
-            for match in self.detect_model(device_name, address)
-            if isinstance(match, SupportedModelMatch)
-        ]
-        if len(supported) != 1:
+        matches = self.detect_model(device_name, address)
+        if len(matches) != 1 or not isinstance(matches[0], SupportedModelMatch):
             return None
         return self.device_from_match(
-            supported[0],
-            display_name=device_name,
+            matches[0],
+            display_name=device_name.strip() or device_name,
             transport_target=transport_target,
         )
 
@@ -538,14 +509,14 @@ class PrinterCatalog:
         model = match.model
         profile = match.profile
         return self._build_device(
-            display_name=display_name or match.detection.name,
+            display_name=display_name or match.detection.names[0],
             profile=profile,
             protocol_family=self._protocol_family_for_model(model, profile),
             protocol_variant=self._protocol_packets_type_for_model(model, profile),
             image_pipeline=self._select_image_pipeline(profile, model),
             runtime_settings=self._runtime_settings_for_model(model, profile),
             model_key=model.model_key,
-            origin_app_packages=model.origin_app_packages,
+            origin_ids=model.origin_ids,
             transport_target=transport_target,
         )
 
@@ -566,7 +537,7 @@ class PrinterCatalog:
             image_pipeline=profile.default_image_pipeline,
             runtime_settings=None,
             model_key=f"manual:{profile.profile_key}",
-            origin_app_packages=(),
+            origin_ids=(),
             transport_target=transport_target,
         )
 
@@ -577,7 +548,7 @@ class PrinterCatalog:
         display_name: Optional[str] = None,
         transport_target: TransportTarget | None = None,
     ) -> PrinterDevice:
-        """Create a runtime device from a model key or public detection name."""
+        """Create a runtime device from a model key or public catalog name."""
         model = self.get_model(key)
         if model is not None:
             return self.device_from_model(
@@ -585,7 +556,7 @@ class PrinterCatalog:
                 display_name=display_name,
                 transport_target=transport_target,
             )
-        matches = self.get_models_by_detection_name(key)
+        matches = self.get_models_by_public_name(key)
         if len(matches) == 1:
             return self.device_from_model(
                 matches[0].model_key,
@@ -595,17 +566,35 @@ class PrinterCatalog:
         if len(matches) > 1:
             candidates = ", ".join(self._format_model_candidate(model) for model in matches)
             raise RuntimeError(
-                f"Printer name '{key}' is ambiguous; choose the original app and use one of these model keys: "
+                f"Printer name '{key}' is ambiguous; choose the source and use one of these model keys: "
                 f"{candidates}"
             )
-        raise RuntimeError(f"Unknown printer model or detection name '{key}'")
+        raise RuntimeError(f"Unknown printer model or catalog name '{key}'")
 
     def get_model(self, model_key: str) -> SupportedPrinterModel | None:
         return self._model_by_key.get(model_key)
 
-    def get_models_by_detection_name(self, name: str) -> tuple[SupportedPrinterModel, ...]:
-        normalized = NamedModelDetection.normalize_public_name(name)
-        return self._models_by_detection_name.get(normalized, ())
+    def device_from_identity(self, identity: str, *, origin_id: str) -> PrinterDevice:
+        """Resolve an exact printer-reported name within one source's catalog.
+
+        Identity aliases are independent of Bluetooth detection and marketing
+        names. Unknown or ambiguous replies never select the first candidate.
+        The caller decodes protocol framing before passing the name here.
+        """
+        identity_key = identity.casefold()
+        matches = [
+            model for model in self._models
+            if origin_id in model.origin_ids
+            and any(name.casefold() == identity_key for name in model.identity_names)
+        ]
+        if len(matches) != 1:
+            reason = "Unknown" if not matches else "Ambiguous"
+            raise ValueError(f"{reason} printer identity {identity!r} for {origin_id}")
+        return self.device_from_model(matches[0].model_key)
+
+    def get_models_by_public_name(self, name: str) -> tuple[SupportedPrinterModel, ...]:
+        normalized = DetectionNormalizer.fold_name(name)
+        return self._models_by_public_name.get(normalized, ())
 
     def require_model(self, model_key: str) -> SupportedPrinterModel:
         model = self.get_model(model_key)
@@ -616,14 +605,12 @@ class PrinterCatalog:
     def get_unsupported_model(self, model_key: str) -> UnsupportedPrinterModel | None:
         return self._unsupported_model_by_key.get(model_key)
 
-    def origin_app_names(self, packages: Iterable[str]) -> tuple[str, ...]:
-        return tuple(self._origin_app_names.get(package, package) for package in packages)
+    def origin_names(self, origin_ids: Iterable[str]) -> tuple[str, ...]:
+        """Resolve source labels for app, SDK, or manufacturer-documentation IDs."""
+        return tuple(self._origin_names.get(origin_id, origin_id) for origin_id in origin_ids)
 
     def _format_model_candidate(self, model: SupportedPrinterModel) -> str:
-        app_names = self.origin_app_names(model.origin_app_packages)
-        if not app_names:
-            return model.model_key
-        return f"{model.model_key} ({', '.join(app_names)})"
+        return f"{model.model_key} ({', '.join(self.origin_names(model.origin_ids))})"
 
     def require_unsupported_model(self, model_key: str) -> UnsupportedPrinterModel:
         model = self.get_unsupported_model(model_key)
@@ -651,6 +638,13 @@ class PrinterCatalog:
             )
             if supported_matches and unsupported_specificity is not None:
                 assert supported_specificity is not None
+                if self._has_shared_ambiguity_group(
+                    (*supported_matches, *unsupported_matches)
+                ):
+                    return tuple(
+                        self._model_match(model, detection)
+                        for model, detection in (*supported_matches, *unsupported_matches)
+                    )
                 if unsupported_specificity > supported_specificity:
                     return tuple(
                         self._model_match(model, detection)
@@ -668,6 +662,16 @@ class PrinterCatalog:
                 )
         return ()
 
+    @staticmethod
+    def _has_shared_ambiguity_group(
+        matches: tuple[
+            tuple[SupportedPrinterModel | UnsupportedPrinterModel, ModelDetection],
+            ...,
+        ],
+    ) -> bool:
+        groups = {model.detection_ambiguity_group for model, _detection in matches}
+        return len(groups) == 1 and None not in groups
+
     def detection_devices(
         self,
         device_name: str,
@@ -679,12 +683,12 @@ class PrinterCatalog:
         """Return printable device candidates for a known detected name.
 
         This keeps supported candidate construction in one place. It may return
-        multiple devices when the same advertised name is source-app ambiguous.
+        multiple devices when the same advertised name is ambiguous across sources.
         """
         return tuple(
             self.device_from_match(
                 match,
-                display_name=display_name or device_name,
+                display_name=(display_name or device_name).strip() or device_name,
                 transport_target=transport_target,
             )
             for match in self.detect_model(device_name, address)
@@ -694,7 +698,7 @@ class PrinterCatalog:
     def _best_detection_matches(
         self,
         entries: Iterable[
-            tuple[SupportedPrinterModel | UnsupportedPrinterModel, NamedModelDetection]
+            tuple[SupportedPrinterModel | UnsupportedPrinterModel, ModelDetection]
         ],
         device_name: str,
         address: Optional[str],
@@ -702,7 +706,7 @@ class PrinterCatalog:
         case_sensitive: bool,
     ) -> tuple[
         tuple[
-            tuple[SupportedPrinterModel | UnsupportedPrinterModel, NamedModelDetection],
+            tuple[SupportedPrinterModel | UnsupportedPrinterModel, ModelDetection],
             ...
         ],
         tuple[int, int, int, int, int] | None,
@@ -710,13 +714,14 @@ class PrinterCatalog:
         matches: list[
             tuple[
                 SupportedPrinterModel | UnsupportedPrinterModel,
-                NamedModelDetection,
+                ModelDetection,
                 tuple[int, int, int, int, int],
             ]
         ] = []
         best_specificity: tuple[int, int, int, int, int] | None = None
         for model, detection in entries:
             specificity = self._matched_detection_specificity(
+                model,
                 detection,
                 device_name,
                 address,
@@ -731,7 +736,7 @@ class PrinterCatalog:
                 matches.append((model, detection, specificity))
 
         deduped: list[
-            tuple[SupportedPrinterModel | UnsupportedPrinterModel, NamedModelDetection]
+            tuple[SupportedPrinterModel | UnsupportedPrinterModel, ModelDetection]
         ] = []
         seen_model_keys: set[str] = set()
         for model, detection, _specificity in matches:
@@ -744,7 +749,7 @@ class PrinterCatalog:
     def _model_match(
         self,
         model: SupportedPrinterModel | UnsupportedPrinterModel,
-        detection: NamedModelDetection,
+        detection: ModelDetection,
     ) -> SupportedModelMatch | UnsupportedModelMatch:
         if isinstance(model, SupportedPrinterModel):
             profile = self._profile_by_key.get(model.profile_key)
@@ -793,7 +798,7 @@ class PrinterCatalog:
             image_pipeline=self._select_image_pipeline(profile, model),
             runtime_settings=self._runtime_settings_for_model(model, profile),
             model_key=model.model_key,
-            origin_app_packages=model.origin_app_packages,
+            origin_ids=model.origin_ids,
             transport_target=transport_target,
         )
 
@@ -836,7 +841,7 @@ class PrinterCatalog:
             runtime_settings=printer_config_parts.runtime_settings,
             model_key=printer_config_parts.model_key
             or f"printer_config:{printer_config_parts.profile.profile_key}",
-            origin_app_packages=printer_config_parts.origin_app_packages,
+            origin_ids=printer_config_parts.origin_ids,
             transport_target=resolved_transport_target,
         )
 
@@ -870,7 +875,7 @@ class PrinterCatalog:
         image_pipeline: ImagePipelineConfig,
         runtime_settings: RuntimeSettings | None,
         model_key: str,
-        origin_app_packages: tuple[str, ...],
+        origin_ids: tuple[str, ...],
         transport_target: TransportTarget | None,
     ) -> PrinterDevice:
         self._validate_protocol_variant(protocol_family, protocol_variant)
@@ -888,7 +893,7 @@ class PrinterCatalog:
             runtime_settings=runtime_settings,
             transport_target=transport_target,
             model_key=model_key,
-            origin_app_packages=origin_app_packages,
+            origin_ids=origin_ids,
         )
 
     @staticmethod

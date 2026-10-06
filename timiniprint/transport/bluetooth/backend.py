@@ -7,6 +7,7 @@ from collections.abc import Callable
 from typing import List, Optional, Tuple
 
 from .adapters import _get_ble_adapter, _get_classic_adapter
+from .classic_receive import ClassicReceiveHub
 from .constants import IS_MACOS, IS_WINDOWS, RFCOMM_CHANNELS
 from .types import DeviceInfo, DeviceTransport, ScanFailure, SocketLike
 from ... import reporting
@@ -14,16 +15,91 @@ from ... import reporting
 _MACOS_FALLBACK_COOLDOWN_SEC = 0.35
 _MACOS_BLE_REFRESH_TIMEOUT_SEC = 3.0
 _CONNECT_TIMEOUT_SEC = 12.0
+_CLASSIC_FLOW_RESUME_TIMEOUT_SEC = 600.0
+
+
+class _ClassicRuntimeSession:
+    """Notification-side runtime adapter without protocol knowledge."""
+
+    def __init__(
+        self,
+        reporter: reporting.Reporter,
+        *,
+        flow_resume_timeout_s: float = _CLASSIC_FLOW_RESUME_TIMEOUT_SEC,
+    ) -> None:
+        self._reporter = reporter
+        self._flow_resume_timeout_s = max(0.0, float(flow_resume_timeout_s))
+        self._flow_condition = threading.Condition()
+        self._flow_paused = False
+        self._flow_closed = False
+
+    def report_debug(self, message: str) -> None:
+        self._reporter.debug(short="Runtime", detail=message)
+
+    def report_warning(self, *, short: str, detail: str) -> None:
+        self._reporter.warning(short=short, detail=detail)
+
+    def set_flow_paused(self, paused: bool, *, payload: bytes = b"") -> None:
+        with self._flow_condition:
+            if self._flow_closed:
+                return
+            changed = self._flow_paused != paused
+            self._flow_paused = paused
+            if not paused:
+                self._flow_condition.notify_all()
+        if changed:
+            label = "Classic flow pause" if paused else "Classic flow resume"
+            detail = "" if not payload else f": {payload.hex()}"
+            self.report_debug(label + detail)
+
+    def reopen_flow(self) -> None:
+        with self._flow_condition:
+            self._flow_paused = False
+            self._flow_closed = False
+            self._flow_condition.notify_all()
+
+    def close_flow(self) -> None:
+        with self._flow_condition:
+            self._flow_paused = False
+            self._flow_closed = True
+            self._flow_condition.notify_all()
+
+    def wait_for_flow(self) -> None:
+        deadline = time.monotonic() + self._flow_resume_timeout_s
+        with self._flow_condition:
+            while self._flow_paused and not self._flow_closed:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError(
+                        "Timed out waiting for Classic Bluetooth flow-control resume"
+                    )
+                self._flow_condition.wait(timeout=remaining)
+            if self._flow_closed:
+                raise RuntimeError(
+                    "Classic Bluetooth disconnected while waiting for flow-control resume"
+                )
 
 
 class SppBackend:
-    def __init__(self, reporter: reporting.Reporter = reporting.DUMMY_REPORTER) -> None:
+    def __init__(
+        self,
+        reporter: reporting.Reporter = reporting.DUMMY_REPORTER,
+        *,
+        classic_flow_resume_timeout_s: float = _CLASSIC_FLOW_RESUME_TIMEOUT_SEC,
+    ) -> None:
         self._sock: Optional[SocketLike] = None
         self._lock = threading.Lock()
+        self._classic_query_lock = threading.Lock()
         self._connected = False
         self._channel: Optional[int] = None
         self._transport: Optional[DeviceTransport] = None
         self._reporter = reporter
+        self._classic_receive_hub: ClassicReceiveHub | None = None
+        self._classic_runtime_controller = None
+        self._classic_runtime_session = _ClassicRuntimeSession(
+            reporter,
+            flow_resume_timeout_s=classic_flow_resume_timeout_s,
+        )
 
     @staticmethod
     async def scan(timeout: float = 5.0) -> List[DeviceInfo]:
@@ -58,28 +134,70 @@ class SppBackend:
         device: DeviceInfo,
         pairing_hint: Optional[bool] = None,
     ) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._connect_attempts_blocking, [device], pairing_hint)
+        await self.connect_attempts([device], pairing_hint=pairing_hint)
 
     async def connect_attempts(
         self,
         attempts: List[DeviceInfo],
         pairing_hint: Optional[bool] = None,
     ) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._connect_attempts_blocking, attempts, pairing_hint)
+        try:
+            await self._run_blocking(self._connect_attempts_blocking, attempts, pairing_hint)
+        except BaseException:
+            try:
+                await self.disconnect()
+            except Exception as exc:
+                self._reporter.warning(short="Connection cleanup failed", detail=str(exc))
+            raise
 
     def is_connected(self) -> bool:
         return self._connected
 
+    @property
+    def transport(self) -> DeviceTransport | None:
+        """Transport which actually connected, including the outcome of fallback."""
+        return self._transport
+
+    async def _run_blocking(self, operation, *args):
+        """Do not abandon live socket I/O when its asyncio caller is cancelled.
+
+        An executor future cannot stop its worker. Let the current operation
+        finish (or reach its transport timeout) before allowing cleanup to
+        close the socket/event loop. Repeated cancellation must not skip this.
+        """
+        pending = asyncio.get_running_loop().run_in_executor(None, operation, *args)
+        try:
+            return await asyncio.shield(pending)
+        except asyncio.CancelledError:
+            while not pending.done():
+                try:
+                    await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+            if not pending.cancelled():
+                pending.exception()  # Retrieve errors without replacing caller cancellation.
+            raise
+
+    async def _stop_classic_runtime_controller(self) -> None:
+        previous = self._classic_runtime_controller
+        self._classic_runtime_controller = None
+        if previous is not None:
+            await previous.stop(self._classic_runtime_session)
+
     async def disconnect(self) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(None, self._disconnect_blocking)
+        try:
+            await self._stop_classic_runtime_controller()
+        finally:
+            await self._run_blocking(self._disconnect_blocking)
 
     async def attach_runtime_controller(self, runtime_controller, *, timeout: float = 1.0) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
+        if self._transport == DeviceTransport.CLASSIC:
+            if runtime_controller is self._classic_runtime_controller:
+                return
+            await self._stop_classic_runtime_controller()
+        await self._run_blocking(
             self._attach_runtime_controller_blocking,
             runtime_controller,
             timeout,
@@ -94,6 +212,9 @@ class SppBackend:
     def can_query_control_packet(self) -> bool:
         return self._can_query_control_packet_blocking()
 
+    def can_wait_for_reply(self) -> bool:
+        return self._can_wait_for_reply_blocking()
+
     def can_wait_for_notification(self) -> bool:
         return self._can_wait_for_notification_blocking()
 
@@ -101,18 +222,14 @@ class SppBackend:
         return self._can_send_control_packet_wait_notification_blocking()
 
     async def send_control_packet(self, packet: bytes, *, timeout: float = 1.0) -> bool:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
+        return await self._run_blocking(
             self._send_control_packet_blocking,
             packet,
             timeout,
         )
 
     async def send_bulk_payload(self, data: bytes, *, timeout: float = 1.0) -> bool:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
+        return await self._run_blocking(
             self._send_bulk_payload_blocking,
             data,
             timeout,
@@ -125,9 +242,7 @@ class SppBackend:
         timeout: float = 1.0,
         reply_complete: Callable[[bytes], bool] | None = None,
     ) -> bytes | None:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
+        return await self._run_blocking(
             self._query_control_packet_blocking,
             packet,
             timeout,
@@ -142,10 +257,24 @@ class SppBackend:
         timeout: float,
         required: bool = True,
     ) -> bytes | None:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
+        return await self._run_blocking(
             self._wait_for_notification_blocking,
+            label,
+            match,
+            timeout,
+            required,
+        )
+
+    async def wait_for_reply(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        *,
+        timeout: float,
+        required: bool = True,
+    ) -> bytes | None:
+        return await self._run_blocking(
+            self._wait_for_reply_blocking,
             label,
             match,
             timeout,
@@ -161,9 +290,7 @@ class SppBackend:
         timeout: float,
         required: bool = True,
     ) -> bytes | None:
-        loop = asyncio.get_running_loop()
-        return await loop.run_in_executor(
-            None,
+        return await self._run_blocking(
             self._send_control_packet_wait_notification_blocking,
             packet,
             label,
@@ -178,9 +305,7 @@ class SppBackend:
         chunk_size: int,
         delay_ms: int,
     ) -> None:
-        loop = asyncio.get_running_loop()
-        await loop.run_in_executor(
-            None,
+        await self._run_blocking(
             self._write_blocking,
             data,
             chunk_size,
@@ -332,6 +457,7 @@ class SppBackend:
                 self._connected = True
                 self._channel = channel
                 self._transport = device.transport
+                self._classic_runtime_session.reopen_flow()
                 self._reporter.debug(
                     short="Bluetooth",
                     detail=(
@@ -365,6 +491,8 @@ class SppBackend:
         raise RuntimeError("Bluetooth connection failed (" + detail + ")")
 
     def _disconnect_blocking(self) -> None:
+        self._classic_runtime_session.close_flow()
+        self._stop_classic_receive_hub()
         if not self._sock:
             self._connected = False
             self._channel = None
@@ -379,7 +507,18 @@ class SppBackend:
             self._transport = None
 
     def _attach_runtime_controller_blocking(self, runtime_controller, timeout: float) -> None:
-        if runtime_controller is None or not self._sock or not self._connected:
+        if not self._sock or not self._connected:
+            return
+        if self._transport == DeviceTransport.CLASSIC:
+            if runtime_controller is None:
+                self._classic_runtime_controller = None
+                return
+            previous = self._classic_runtime_controller
+            if runtime_controller is not previous:
+                self._classic_runtime_controller = runtime_controller
+            hub = self._ensure_classic_receive_hub()
+            hub.set_listener(self._handle_classic_payload)
+            hub.start()
             return
         attach_runtime_controller = getattr(self._sock, "attach_runtime_controller", None)
         if callable(attach_runtime_controller):
@@ -420,6 +559,13 @@ class SppBackend:
         if callable(can_wait_for_notification):
             return bool(can_wait_for_notification())
         return False
+
+    def _can_wait_for_reply_blocking(self) -> bool:
+        if not self._sock or not self._connected:
+            return False
+        if self._transport == DeviceTransport.BLE:
+            return self._can_wait_for_notification_blocking()
+        return callable(getattr(self._sock, "recv", None))
 
     def _can_send_control_packet_wait_notification_blocking(self) -> bool:
         if not self._sock or not self._connected or self._transport != DeviceTransport.BLE:
@@ -468,13 +614,13 @@ class SppBackend:
                     reply_complete=reply_complete,
                 )
             return None
-        with self._lock:
-            return _query_control_packet(
-                self._sock,
-                packet,
-                timeout=timeout,
-                reply_complete=reply_complete,
-            )
+        with self._classic_query_lock:
+            hub = self._ensure_classic_receive_hub()
+            waiter = hub.register(hub.mark(), reply_complete)
+            with self._lock:
+                _send_all(self._sock, packet)
+            hub.start()
+            return hub.wait(waiter, timeout=timeout)
 
     def _wait_for_notification_blocking(
         self,
@@ -498,6 +644,33 @@ class SppBackend:
             timeout=timeout,
             required=required,
         )
+
+    def _wait_for_reply_blocking(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        timeout: float,
+        required: bool,
+    ) -> bytes | None:
+        if not self._sock or not self._connected:
+            if required:
+                raise RuntimeError("Protocol reply wait unavailable")
+            return None
+        if self._transport == DeviceTransport.BLE:
+            return self._wait_for_notification_blocking(
+                label,
+                match,
+                timeout,
+                required,
+            )
+        if not callable(getattr(self._sock, "recv", None)):
+            if required:
+                raise RuntimeError("Protocol reply wait unavailable")
+            return None
+        hub = self._ensure_classic_receive_hub()
+        waiter = hub.register_passive(match)
+        hub.start()
+        return hub.wait(waiter, timeout=timeout, claim_passive=True)
 
     def _send_control_packet_wait_notification_blocking(
         self,
@@ -560,7 +733,10 @@ class SppBackend:
 
         while offset < len(data):
             chunk = data[offset : offset + effective_chunk_size]
+            self._classic_runtime_session.wait_for_flow()
             with self._lock:
+                if not self._sock or not self._connected:
+                    raise RuntimeError("Not connected to a Bluetooth device")
                 _send_all(self._sock, chunk)
 
             offset += len(chunk)
@@ -593,6 +769,39 @@ class SppBackend:
                 f"elapsed_ms={elapsed_ms}"
             ),
         )
+
+    def _ensure_classic_receive_hub(self) -> ClassicReceiveHub:
+        if not self._sock or not self._connected or self._transport != DeviceTransport.CLASSIC:
+            raise RuntimeError("Classic Bluetooth receive hub unavailable")
+        if self._classic_receive_hub is None:
+            self._classic_receive_hub = ClassicReceiveHub(
+                self._sock,
+                listener=(
+                    self._handle_classic_payload
+                    if self._classic_runtime_controller is not None
+                    else None
+                ),
+            )
+        return self._classic_receive_hub
+
+    def _stop_classic_receive_hub(self) -> None:
+        hub = self._classic_receive_hub
+        self._classic_receive_hub = None
+        self._classic_runtime_controller = None
+        if hub is not None:
+            hub.stop()
+
+    def _handle_classic_payload(self, payload: bytes) -> None:
+        controller = self._classic_runtime_controller
+        if controller is None:
+            return
+        try:
+            controller.handle_notification(self._classic_runtime_session, payload)
+        except Exception as exc:
+            self._reporter.debug(
+                short="Bluetooth",
+                detail=f"Classic runtime notification handler failed: {exc}",
+            )
 
 
 def _scan_blocking(
@@ -699,69 +908,10 @@ def _send_all(sock: SocketLike, data: bytes) -> None:
         offset += sent
 
 
-def _recv_until_match_or_timeout(
-    sock: SocketLike,
-    *,
-    timeout: float,
-    reply_complete: Callable[[bytes], bool] | None = None,
-) -> bytes | None:
-    recv = getattr(sock, "recv", None)
-    if not callable(recv):
-        return None
-    settimeout = getattr(sock, "settimeout", None)
-    gettimeout = getattr(sock, "gettimeout", None)
-    previous_timeout = None
-    if callable(gettimeout):
-        try:
-            previous_timeout = gettimeout()
-        except Exception:
-            previous_timeout = None
-    deadline = time.monotonic() + max(0.0, timeout)
-    chunks = bytearray()
-    try:
-        while True:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                break
-            if callable(settimeout):
-                settimeout(remaining)
-            try:
-                chunk = recv(4096)
-            except Exception as exc:
-                if _is_timeout_error(exc):
-                    break
-                raise
-            if not chunk:
-                break
-            chunks.extend(chunk)
-            if reply_complete is not None and reply_complete(bytes(chunks)):
-                break
-    finally:
-        if callable(settimeout):
-            try:
-                settimeout(previous_timeout)
-            except Exception:
-                pass
-    if not chunks:
-        return None
-    return bytes(chunks)
-
-
 def _send_control_packet(sock: SocketLike, packet: bytes, *, timeout: float) -> bool:
     _ = timeout
     _send_all(sock, packet)
     return True
-
-
-def _query_control_packet(
-    sock: SocketLike,
-    packet: bytes,
-    *,
-    timeout: float,
-    reply_complete: Callable[[bytes], bool] | None = None,
-) -> bytes | None:
-    _send_all(sock, packet)
-    return _recv_until_match_or_timeout(sock, timeout=timeout, reply_complete=reply_complete)
 
 
 def _is_timeout_error(exc: Exception) -> bool:

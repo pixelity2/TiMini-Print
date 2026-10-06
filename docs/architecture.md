@@ -6,16 +6,54 @@ Read [protocol.md](protocol.md) first if you want to use TiMini-Print from your 
 
 The app-level flow is:
 
-1. `devices` resolves a `PrinterDevice`
+1. `devices` resolves an initial `PrinterDevice`
 2. `transport` opens a connector-specific connection
-3. `printing.connected.connect_printer(...)` prepares runtime state
+3. `printing.connected.connect_printer(...)` prepares the complete configuration and runtime before publishing a connected printer
 4. `ConnectedPrinter` prints files/text or sends prepared jobs
 5. `protocol` builds packet payloads and optional protocol steps
 6. `transport` writes bytes and exposes generic query/wait primitives
 
-The important object at runtime is `PrinterDevice`. It is the shared description used by protocol, printing, and transport without making those packages own each other.
+`PrinterDevice` is an immutable configuration, not a live connection. A catalog
+selection may still need identification. `RuntimeController.prepare(...)`
+returns one `PreparedPrinter`: the final device, its negotiated capability
+snapshot, and the controller owning the session state. `ConnectedPrinter`
+stores this result, not a second independently supplied device description.
+
+Model, geometry, and protocol selection are parts of the same preparation.
+A bootstrap may select a different family, but must return its prepared
+controller and explicitly transfer any necessary negotiated state. Preparation
+checks that the selected configuration still fits the open transport. It never
+silently reconnects or changes GATT bindings. Failed or cancelled preparation
+closes the acquired connection before exposing a printable object.
+
+Preparation keeps protocol queries separate from configuration assembly.
+Once a family has selected and validated its recipe, use
+`selected.resolve_for_connection(original, refine_profile=...)` to assemble the
+device without I/O. The selected recipe owns identity, protocol, raster and
+runtime settings. User profile overrides survive only for the same profile
+key; the optional pure profile refinement then applies confirmed hardware
+constraints. The original connection address, stream settings and MTU request
+are retained. This does not bypass preparation's GATT or controller checks.
+Manual recipe validation and any conditional queries remain family-specific.
+
+Sending reuses that controller for all pages, copies, and subsequent jobs. It
+does not construct controllers or copy state from a previous controller.
+Reconnect starts a fresh preparation. Live status and flow control remain
+mutable controller state; the published print configuration remains immutable.
+
+The file/raster builders take a device and optional capability data, never a
+live controller. Known configurations can still build jobs offline. Printer
+identity aliases are matched by the catalog independently of Bluetooth names;
+unknown or ambiguous identities are not resolved by catalog order.
 
 ## Package Boundaries
+
+High-level image selection belongs to `PrintSettings` (defined in
+`printing.settings`): `image_mode` combines grayscale and monochrome conversion
+choices for UI/API clients. It resolves through `PrinterProtocol` using the
+selected paper and prepared capabilities. `DitherMode` and `PixelFormat` stay
+separate raster concepts; protocol encoders do not learn UI image-mode names.
+Once rendered, a page's resolved pipeline is authoritative when building its job.
 
 ### `timiniprint.devices`
 Owns printer description and catalog resolution.
@@ -53,7 +91,7 @@ It contains connector interfaces, connection implementations, Bluetooth adapters
 A resolved printer instance as the program intends to use it. It combines display name, profile, protocol family, protocol variant, image pipeline, runtime settings, paper presets, optional transport target, and the BLE transport profile derived by the devices layer.
 
 ### `ConnectedPrinter`
-The high-level object for an active printer session. It owns an active connection and prepared runtime context, then exposes `print_file(...)`, `print_text(...)`, `send_job(...)`, `feed()`, `retract()`, and `disconnect()`.
+The high-level object for an active printer session. It owns an active connection and its `PreparedPrinter` result, then exposes `print_file(...)`, `print_text(...)`, `send_job(...)`, `feed()`, `retract()`, and `disconnect()`.
 
 CLI and GUI should use `ConnectedPrinter` instead of manually combining `PrintJobBuilder`, runtime preparation, and `send_prepared_job`.
 
@@ -102,9 +140,30 @@ There are two kinds of protocol-related behavior:
 
 Stateless packet formats belong in `timiniprint.protocol.families.*`. Runtime behavior belongs in `timiniprint.printing.runtime.*` when it depends on current session state, notifications, timing, previous writes, firmware replies, or completion waits.
 
-`prepare_connection_runtime(...)` selects a runtime controller for the resolved `PrinterDevice`. If no controller is needed, it returns an empty context. If a controller is needed, it may attach to the connection, probe capabilities, run a handshake, or prepare notification state.
+`RuntimeController.job_scope(...)` brackets one send and its completion wait.
+It arms job-local reply state before any bytes are sent and releases it on
+success, error or cancellation. Payload, named-step, controller-handled and
+stream-fallback paths all use the same scope; transport does not own this state.
+
+`prepare_connection_runtime(...)` selects a runtime controller for the initial `PrinterDevice`, or uses an explicitly supplied bootstrap. Without a controller, the result still contains the final device. With a controller, its `prepare(...)` resolves identity, geometry, capabilities and session state in one operation.
+
+Preparation may select another protocol family only with its ready runtime (or no controller for a stateless recipe). It must retain the transport target, SPP/BLE policy, stream settings and BLE MTU request. An active BLE connection must retain its applied GATT profile, exposed by `connection.active_ble_profile`; an SPP/serial connection reports `None`. This is based on the transport that connected, including fallback, not the discovery candidates. Custom connections without that metadata cannot select a different BLE profile. A different active transport setup requires a separate connection, not an in-place mutation of the session.
+
+The adapter owns the lifecycle of an attached controller: it stops the old
+receiver in its owning event loop before replacement or disconnect. A prepared
+replacement is installed without repeating initialization or copying runtime
+state. Executor-backed I/O must finish before closing the socket and its loop,
+including after caller cancellation. These are transport lifecycle rules, not
+printer-family policy.
 
 GATT write response is not a printer protocol ACK. If a family needs ACKs, status, or completion waits, model that as protocol steps and runtime controller behavior, not as transport adapter policy.
+
+BLE profiles may opt into `notify_service_uuids`: the adapter subscribes to all
+notify/indicate characteristics in those services and cleans up each successful
+subscription. Empty service selection preserves the existing characteristic
+selection. The transport selects endpoints by GATT metadata, never by opcodes.
+On receipt, runtime observers update session state before pending reply
+predicates run; this allows passive waits to depend on parsed runtime state.
 
 ## Detecting Versus Discovering
 
@@ -120,9 +179,20 @@ Transport owns scanning mechanics. Devices own turning raw endpoints into logica
 
 User-facing paper choices are catalog data. Profiles list exact paper preset keys; `PrintSettings.paper_preset_key` selects one for file printing.
 
-Rendering uses the preset's render width. Protocol families receive low-level values they understand, such as left padding, maximum sheet height, or `paper_mode`. Transport does not receive media data.
+Rendering uses the preset's render width, optional fixed content height, leading
+padding, and orientation transform. The printing layer applies the equivalent
+layout to callers that provide an already prepared raster. Final paper/canvas
+padding can include an exact raster height. Protocol families receive only
+low-level values they understand, such as left padding, maximum sheet height,
+or `paper_mode`. Transport does not receive media data.
 
 `paper_mode` is a protocol recipe value. It must not become the GUI/CLI data source for paper selection.
+
+`PrinterProtocol` resolves editable profile values before dispatching a
+`PrintJobRequest`. The request carries the selected text/image `energy`,
+the image-only `image_energy` at the same density, and `back_paper_num`
+for recipes that need a positioning offset. Family builders must not maintain
+a second model-specific table for these profile values.
 
 Detailed paper preset data rules are in [catalog.md](catalog.md).
 
@@ -131,6 +201,7 @@ Detailed paper preset data rules are in [catalog.md](catalog.md).
 Allowed direction is:
 
 - `rendering -> raster`
+- `devices -> raster`
 - `devices -> protocol.family|protocol.types`
 - `protocol -> raster`
 - `printing -> devices`

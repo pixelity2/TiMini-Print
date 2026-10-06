@@ -12,7 +12,12 @@ from timiniprint.devices import (
     UnsupportedModelMatch,
 )
 from timiniprint.devices.model_codec import model_from_json, model_to_json
-from timiniprint.devices.profiles import PrinterModel, PrinterProfile, SupportedPrinterModel
+from timiniprint.devices.profiles import (
+    PrinterModel,
+    PrinterProfile,
+    SupportedPrinterModel,
+    WhitespaceMode,
+)
 from timiniprint.protocol import PrinterProtocol
 from timiniprint.protocol.family import ProtocolFamily
 from timiniprint.protocol.types import ImageEncoding, PaperMode
@@ -104,13 +109,10 @@ def _model_payload(
 ) -> dict:
     payload = {
         "model_key": model_key,
-        "origin_app_packages": ["com.example.demo"],
+        "origin_ids": ["com.example.demo"],
         "detections": [
             {
-                "name": "DEMO",
-                "detection": {
-                    "prefixes": prefixes or ["DEMO"],
-                },
+                "prefixes": prefixes or ["DEMO"],
             }
         ],
         "profile_key": profile_key,
@@ -118,7 +120,7 @@ def _model_payload(
     if protocol_family is not None:
         payload["protocol_override"] = {"type": protocol_family}
     if mac_suffixes:
-        payload["detections"][0]["detection"]["mac_suffixes"] = mac_suffixes
+        payload["detections"][0]["mac_suffixes"] = mac_suffixes
     if profile_runtime_preset_key is not None:
         payload["profile_runtime_preset_key"] = profile_runtime_preset_key
     return payload
@@ -135,6 +137,31 @@ def _model_keys(matches: tuple[ModelMatch, ...]) -> set[str]:
 
 
 class DevicesModelsTests(unittest.TestCase):
+    def test_manual_only_model_roundtrips_and_never_matches_bluetooth(self) -> None:
+        profile = model_from_json(PrinterProfile, _profile_payload())
+        payload = {
+            "model_key": "manual_only",
+            "profile_key": profile.profile_key,
+            "origin_ids": ["vendor.manual"],
+            "marketing_names": ["Manual model"],
+            "detections": [],
+        }
+        model = model_from_json(SupportedPrinterModel, payload)
+        catalog = PrinterCatalog([profile], [model])
+        self.assertEqual(model.names, ("Manual model",))
+        self.assertEqual(
+            model_from_json(SupportedPrinterModel, model_to_json(model)), model,
+        )
+        self.assertEqual(catalog.device_from_key("Manual model").model_key, "manual_only")
+        self.assertEqual(catalog.device_from_model("manual_only").profile_key, profile.profile_key)
+        for name in ("Manual model", "manual_only", "Manual model-1234"):
+            self.assertEqual(catalog.detect_model(name), ())
+            self.assertIsNone(catalog.detect_device(name))
+        with self.assertRaisesRegex(ValueError, "requires detections or marketing names"):
+            model_from_json(SupportedPrinterModel, {**payload, "marketing_names": []})
+        with self.assertRaisesRegex(ValueError, "must not contain blanks"):
+            model_from_json(SupportedPrinterModel, {**payload, "marketing_names": [" "]})
+
     def setUp(self) -> None:
         reset_registry_cache()
         self.catalog = PrinterCatalog.load()
@@ -164,6 +191,67 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertEqual(profile.stream.chunk_size, 180)
         self.assertEqual(profile.stream.delay_ms, 4)
 
+    def test_catalog_whitespace_policies_follow_source_apps(self) -> None:
+        expected_modes = {
+            "com.fun.mxw": WhitespaceMode.REMOVE,
+            "com.bleem.liugm": WhitespaceMode.REMOVE,
+            "com.project.aimotech.printmaster": WhitespaceMode.REMOVE,
+            "com.quyin.phomemo": WhitespaceMode.TRIM,
+            "com.frogtosea.tinyPrint": WhitespaceMode.PRESERVE,
+            "com.bes.print.insta": WhitespaceMode.PRESERVE,
+            "com.dingdang.newprint": WhitespaceMode.PRESERVE,
+            "com.fyhd.toprint": WhitespaceMode.PRESERVE,
+            "com.gengcon.android.jccloudprinter": WhitespaceMode.PRESERVE,
+            "com.lailaixiong.funnyprint": WhitespaceMode.PRESERVE,
+            "com.sandu.JxPrinter": WhitespaceMode.PRESERVE,
+            "com.xinye.snaptag": WhitespaceMode.PRESERVE,
+        }
+
+        for model in (*self.catalog.models, *self.catalog.unsupported_models):
+            for package in model.origin_ids:
+                with self.subTest(model=model.model_key, package=package):
+                    self.assertEqual(model.whitespace_mode, expected_modes[package])
+
+    def test_preserve_models_do_not_infer_missing_internal_spaces(self) -> None:
+        self.assertEqual(
+            _single_match(self.catalog.detect_model("B1 Pro")).model.model_key,
+            "unsupported_todo_niimbot_candidates_b1_pro",
+        )
+        self.assertNotIn(
+            "unsupported_todo_niimbot_candidates_b1_pro",
+            _model_keys(self.catalog.detect_model("B1Pro")),
+        )
+        self.assertEqual(
+            _single_match(self.catalog.detect_model("S001")).model.model_key,
+            "orgstra_s001",
+        )
+        self.assertEqual(self.catalog.detect_model("S 001"), ())
+
+    def test_v5x_aliases_share_one_detection_object(self) -> None:
+        model = self.catalog.require_model("v5x")
+
+        self.assertEqual(len(model.detections), 1)
+        self.assertEqual(
+            model.detections[0].exact_names,
+            (
+                "V5X",
+                "X1",
+                "X2",
+                "MXW01",
+                "MXW01-1",
+                "C17",
+                "MXW-W5",
+                "AC695X_PRINT",
+                "JK01",
+                "PORTABLEPRINTER",
+                "INSTANTPRINTPLUS",
+                "REKA",
+                "HDMDT-00",
+                "KERUI",
+                "BH03",
+            ),
+        )
+
     def test_unsupported_models_are_detected_without_creating_devices(self) -> None:
         self.assertIsNone(self.catalog.detect_device("P12"))
 
@@ -190,7 +278,7 @@ class DevicesModelsTests(unittest.TestCase):
         for model in self.catalog.unsupported_models:
             with self.subTest(model=model.model_key):
                 self.assertIsInstance(model, PrinterModel)
-                self.assertTrue(model.origin_app_packages)
+                self.assertTrue(model.origin_ids)
                 if model.profile_key_prediction is not None:
                     self.assertNotIn(model.profile_key_prediction, profile_keys)
                     self.assertNotIn("Print Master", model.profile_key_prediction)
@@ -201,8 +289,9 @@ class DevicesModelsTests(unittest.TestCase):
                     self.assertNotIn(" ", model.profile_key_prediction)
                 for detection in model.detections:
                     self.assertTrue(
-                        detection.detection.prefixes
-                        or detection.detection.exact_names
+                        detection.prefixes
+                        or detection.exact_names
+                        or detection.substrings
                     )
 
     def test_unsupported_case_variants_can_stay_source_distinct(self) -> None:
@@ -213,17 +302,17 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertIsInstance(luck_d11s, UnsupportedModelMatch)
         assert isinstance(niimbot_d11s, SupportedModelMatch)
         assert isinstance(luck_d11s, UnsupportedModelMatch)
-        self.assertEqual(niimbot_d11s.model.model_key, "niimbot_d11")
-        self.assertEqual(niimbot_d11s.model.origin_app_packages, ("com.gengcon.android.jccloudprinter",))
+        self.assertEqual(niimbot_d11s.model.model_key, "niimbot_d11s")
+        self.assertEqual(niimbot_d11s.model.origin_ids, ("com.gengcon.android.jccloudprinter",))
         self.assertEqual(luck_d11s.model.model_key, "unsupported_todo_luck_mpl11")
-        self.assertEqual(luck_d11s.model.origin_app_packages, ("com.dingdang.newprint",))
+        self.assertEqual(luck_d11s.model.origin_ids, ("com.dingdang.newprint",))
 
     def test_detect_model_returns_supported_match_for_printable_models(self) -> None:
         match = _single_match(self.catalog.detect_model("X6H-1234"))
 
         self.assertIsInstance(match, SupportedModelMatch)
         assert isinstance(match, SupportedModelMatch)
-        self.assertEqual(match.detection.name, "X6H")
+        self.assertIn("X6H", match.detection.names)
         self.assertEqual(match.profile.profile_key, "x6h")
 
     def test_supported_model_keys_do_not_use_synthetic_model_prefix(self) -> None:
@@ -252,9 +341,9 @@ class DevicesModelsTests(unittest.TestCase):
                     self.assertIsInstance(preset_key, str)
                     self.assertIn(preset_key, paper_presets)
 
-    def test_origin_app_names_are_loaded_from_catalog_data(self) -> None:
+    def test_origin_names_are_loaded_from_catalog_data(self) -> None:
         self.assertEqual(
-            self.catalog.origin_app_names(
+            self.catalog.origin_names(
                 (
                     "com.frogtosea.tinyPrint",
                     "com.fyhd.toprint",
@@ -268,7 +357,7 @@ class DevicesModelsTests(unittest.TestCase):
 
     def test_tinyprint_short_tokens_do_not_steal_other_sources(self) -> None:
         expectations = {
-            "D11S": "niimbot_d11",
+            "D11S": "niimbot_d11s",
             "P1_1234": "eleph_tspl_p1",
             "X1": "v5x",
             "X6": "yt01_v5g",
@@ -319,7 +408,7 @@ class DevicesModelsTests(unittest.TestCase):
             with self.subTest(name=name):
                 match = _single_match(self.catalog.detect_model(name, "AA:BB:CC:DD:EE:58"))
                 self.assertEqual(match.model.model_key, model_key)
-                self.assertEqual(match.detection.name, detection_name)
+                self.assertIn(detection_name, match.detection.names)
 
     def test_tinyprint_recent_source_aliases_detect_to_source_profiles(self) -> None:
         expectations = {
@@ -334,8 +423,6 @@ class DevicesModelsTests(unittest.TestCase):
             "WQ02-1234": ("wq02", "wq02"),
             "L1-1234": ("l1_u2", "l1_u2"),
             "U2-1234": ("l1_u2", "l1_u2"),
-            "LP100": ("lp100", "lp100"),
-            "LP100-1234": ("lp100", "lp100"),
             "AI01-1234": ("p5ai", "m01"),
             "GV-MA211-1234": ("cmt_0510", "gb03"),
             "Audio Print-1234": ("x16", "x16"),
@@ -354,6 +441,16 @@ class DevicesModelsTests(unittest.TestCase):
                 assert device is not None
                 self.assertEqual(device.model_key, model_key)
                 self.assertEqual(device.profile_key, profile_key)
+
+        self.assertIsNone(self.catalog.detect_device("LP100"))
+        self.assertEqual(
+            _model_keys(self.catalog.detect_model("LP100")),
+            {"lp100", "unsupported_lp100_family_lp100"},
+        )
+        self.assertEqual(
+            self.catalog.detect_device("LP100-1234").model_key,
+            "lp100",
+        )
 
     def test_model_codec_rejects_non_positive_stream_chunk_size(self) -> None:
         payload = _profile_payload()
@@ -378,6 +475,9 @@ class DevicesModelsTests(unittest.TestCase):
                 "label": "Plain roll",
                 "paper_width_px": 384,
                 "render_width_px": 384,
+                "top_padding_px": 80,
+                "raster_height_px": 640,
+                "mirror_horizontal": True,
                 "paper_mode": "plain",
             },
             {
@@ -393,6 +493,29 @@ class DevicesModelsTests(unittest.TestCase):
         profile = model_from_json(PrinterProfile, payload)
 
         self.assertEqual(profile.default_paper_mode, PaperMode.TAG)
+        self.assertEqual(profile.paper_presets[0].top_padding_px, 80)
+        self.assertEqual(profile.paper_presets[0].raster_height_px, 640)
+        self.assertTrue(profile.paper_presets[0].mirror_horizontal)
+
+    def test_model_codec_rejects_paper_content_that_overlaps_trailing_boundary(self) -> None:
+        payload = _with_optional_speed(_profile_payload(), None)
+        payload["paper_presets"] = [
+            {
+                "key": "sheet",
+                "label": "Sheet",
+                "paper_width_px": 384,
+                "render_width_px": 384,
+                "render_height_px": 256,
+                "top_padding_px": 80,
+                "raster_height_px": 320,
+            },
+        ]
+
+        with self.assertRaisesRegex(
+            ValueError,
+            "render_height_px plus top_padding_px must not exceed raster_height_px",
+        ):
+            model_from_json(PrinterProfile, payload)
 
     def test_model_codec_rejects_missing_paper_presets(self) -> None:
         payload = _profile_payload()
@@ -408,14 +531,99 @@ class DevicesModelsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unknown PrinterProfile field"):
             model_from_json(PrinterProfile, payload)
 
-    def test_model_marketing_name_is_presentation_only(self) -> None:
+    def test_model_marketing_names_are_public_manual_aliases(self) -> None:
         payload = _model_payload()
-        payload["marketing_name"] = "Friendly Cat Printer"
+        payload["marketing_names"] = ["Friendly Cat Printer"]
 
         model = model_from_json(SupportedPrinterModel, payload)
 
-        self.assertEqual(model.names, ("DEMO",))
-        self.assertEqual(model.marketing_name, "Friendly Cat Printer")
+        self.assertEqual(model.names, ("Friendly Cat Printer", "DEMO"))
+        self.assertEqual(model.marketing_names, ("Friendly Cat Printer",))
+        self.assertEqual(model_to_json(model)["detections"][0]["prefixes"], ["DEMO"])
+
+        profile = model_from_json(PrinterProfile, _profile_payload())
+        catalog = PrinterCatalog([profile], [model])
+        self.assertEqual(
+            catalog.get_models_by_public_name("friendlycatprinter"),
+            (model,),
+        )
+        self.assertEqual(catalog.detect_model("Friendly Cat Printer"), ())
+
+    def test_model_whitespace_mode_controls_catalog_detection(self) -> None:
+        payload = _model_payload()
+        payload["whitespace_mode"] = "preserve"
+        payload["detections"] = [{"exact_names": ["M50 "]}]
+        model = model_from_json(SupportedPrinterModel, payload)
+        profile = model_from_json(PrinterProfile, _profile_payload())
+        catalog = PrinterCatalog([profile], [model])
+
+        self.assertEqual(model.whitespace_mode, WhitespaceMode.PRESERVE)
+        self.assertEqual(len(catalog.detect_model("M50 ")), 1)
+        self.assertEqual(catalog.detect_model("M50"), ())
+        self.assertEqual(catalog.detect_device("M50 ").display_name, "M50")
+
+    def test_detection_can_exclude_a_more_literal_prefix(self) -> None:
+        literal_payload = _model_payload(model_key="literal_pro")
+        literal_payload["whitespace_mode"] = "preserve"
+        literal_payload["detections"] = [{"prefixes": ["X2 Pro"]}]
+        broad_payload = _model_payload(model_key="broad_pro")
+        broad_payload["whitespace_mode"] = "preserve"
+        broad_payload["detections"] = [
+            {
+                "prefixes": ["X2"],
+                "substrings": ["Pro"],
+                "excluded_prefixes": ["X2 Pro"],
+                "all_of": True,
+            }
+        ]
+        profile = model_from_json(PrinterProfile, _profile_payload())
+        catalog = PrinterCatalog(
+            [profile],
+            [
+                model_from_json(SupportedPrinterModel, literal_payload),
+                model_from_json(SupportedPrinterModel, broad_payload),
+            ],
+        )
+
+        self.assertEqual(
+            _single_match(catalog.detect_model("X2 Pro-123")).model.model_key,
+            "literal_pro",
+        )
+        self.assertEqual(
+            _single_match(catalog.detect_model("X2-any-Pro-123")).model.model_key,
+            "broad_pro",
+        )
+        self.assertEqual(
+            model_to_json(model_from_json(SupportedPrinterModel, broad_payload))[
+                "detections"
+            ][0]["excluded_prefixes"],
+            ["X2 Pro"],
+        )
+
+    def test_all_of_detection_beats_its_broader_prefix(self) -> None:
+        ordinary_payload = _model_payload(model_key="ordinary")
+        ordinary_payload["detections"] = [{"prefixes": ["S2"]}]
+        pro_payload = _model_payload(model_key="pro")
+        pro_payload["detections"] = [
+            {
+                "prefixes": ["S2"],
+                "substrings": ["pro"],
+                "all_of": True,
+            }
+        ]
+        ordinary = model_from_json(SupportedPrinterModel, ordinary_payload)
+        pro = model_from_json(SupportedPrinterModel, pro_payload)
+        profile = model_from_json(PrinterProfile, _profile_payload())
+        catalog = PrinterCatalog([profile], [ordinary, pro])
+
+        self.assertEqual(
+            _single_match(catalog.detect_model("S2-label")).model.model_key,
+            "ordinary",
+        )
+        self.assertEqual(
+            _single_match(catalog.detect_model("S2-label-pro")).model.model_key,
+            "pro",
+        )
 
     def test_model_codec_profile_roundtrip_keeps_normalized_shape(self) -> None:
         payload = _profile_payload()
@@ -596,7 +804,7 @@ class DevicesModelsTests(unittest.TestCase):
             self.catalog.device_from_key("P1")
 
     def test_device_from_key_does_not_resolve_profile_keys(self) -> None:
-        with self.assertRaisesRegex(RuntimeError, "Unknown printer model or detection name"):
+        with self.assertRaisesRegex(RuntimeError, "Unknown printer model or catalog name"):
             self.catalog.device_from_key("v5g_small_203")
 
     def test_direct_profiles_resolve_without_alias_semantics(self) -> None:
@@ -668,8 +876,7 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertFalse(x16.profile.can_print_label)
         self.assertEqual(x16.profile.energy.image.middle, 5000)
 
-        lp100 = self.catalog.detect_device("LP100")
-        self.assertIsNotNone(lp100)
+        lp100 = self.catalog.device_from_model("lp100")
         self.assertEqual(lp100.profile_key, "lp100")
         self.assertEqual(lp100.protocol_family, ProtocolFamily.TINY_PREFIXED)
         self.assertEqual(lp100.profile.energy.image.low, 100)
@@ -706,8 +913,7 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertEqual(jxm800.profile.default_paper_preset.left_padding_px, 64)
         self.assertEqual(jxm800.profile.default_paper_preset.paper_width_px, 1664)
 
-        gt08 = self.catalog.detect_device("GT08-1234")
-        self.assertIsNotNone(gt08)
+        gt08 = self.catalog.device_from_model("gt08")
         self.assertEqual(gt08.profile_key, "gt08")
         self.assertEqual(gt08.profile.default_paper_preset.left_padding_px, 0)
         self.assertEqual(gt08.profile.default_paper_preset.render_width_px, 1600)
@@ -762,7 +968,7 @@ class DevicesModelsTests(unittest.TestCase):
             (PaperMode.PLAIN, PaperMode.A4_SHEET),
         )
 
-    def test_origin_app_packages_keep_conflicting_names_explicit(self) -> None:
+    def test_origin_ids_keep_conflicting_names_explicit(self) -> None:
         tiny_p1 = self.catalog.detect_model("P1-")
         eleph_p1 = _single_match(self.catalog.detect_model("P1_"))
         toprint_p1 = self.catalog.detect_model("P1")
@@ -780,21 +986,21 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertEqual(tiny_d1.model.model_key, "pocket_printer")
         self.assertEqual(
             {
-                match.model.origin_app_packages[0]
+                match.model.origin_ids[0]
                 for match in tiny_p1
             },
             {"com.frogtosea.tinyPrint", "com.fyhd.toprint"},
         )
-        self.assertEqual(eleph_p1.model.origin_app_packages[0], "com.sandu.JxPrinter")
+        self.assertEqual(eleph_p1.model.origin_ids[0], "com.sandu.JxPrinter")
         self.assertEqual(
             {
-                match.model.origin_app_packages[0]
+                match.model.origin_ids[0]
                 for match in toprint_p1
             },
             {"com.frogtosea.tinyPrint", "com.fyhd.toprint"},
         )
-        self.assertEqual(dck_d1.model.origin_app_packages[0], "com.fun.mxw")
-        self.assertEqual(dck_d1.model.origin_app_packages[1], "com.bleem.liugm")
+        self.assertEqual(dck_d1.model.origin_ids[0], "com.fun.mxw")
+        self.assertEqual(dck_d1.model.origin_ids[1], "com.bleem.liugm")
 
     def test_niimbot_d110_matches_source_separator_forms(self) -> None:
         for name in ("D110", "D110-ABCD", "D110_1234", "D110__1234", "D110--1234"):
@@ -818,17 +1024,16 @@ class DevicesModelsTests(unittest.TestCase):
         self.assertIsInstance(p3, UnsupportedModelMatch)
         self.assertEqual(p3.model.model_key, "unsupported_toprint_p3")
 
-        self.assertEqual(_model_keys(gt08), {"gt08"})
-        self.assertEqual(_model_keys(gw08), {"gt08"})
-
-        gt08_device = self.catalog.detect_device("GT08")
-        gw08_device = self.catalog.detect_device("GW08")
-        self.assertIsNotNone(gt08_device)
-        self.assertIsNotNone(gw08_device)
-        assert gt08_device is not None
-        assert gw08_device is not None
-        self.assertEqual(gt08_device.model_key, "gt08")
-        self.assertEqual(gw08_device.model_key, "gt08")
+        self.assertEqual(
+            _model_keys(gt08),
+            {"gt08", "unsupported_toprint_gt08"},
+        )
+        self.assertEqual(
+            _model_keys(gw08),
+            {"gt08", "unsupported_toprint_gw08"},
+        )
+        self.assertIsNone(self.catalog.detect_device("GT08"))
+        self.assertIsNone(self.catalog.detect_device("GW08"))
 
     def test_old_small_bucket_uses_v5g_and_mac59_switches_family_only(self) -> None:
         normal = self.catalog.detect_device("MX05", "AA:BB:CC:DD:EE:58")
@@ -864,17 +1069,17 @@ class DevicesModelsTests(unittest.TestCase):
         source_apps = {"com.fun.mxw", "com.bleem.liugm"}
 
         for model in [*self.catalog.models, *self.catalog.unsupported_models]:
-            if not source_apps.intersection(model.origin_app_packages):
+            if not source_apps.intersection(model.origin_ids):
                 continue
             for detection in model.detections:
-                with self.subTest(model=model.model_key, detection=detection.name):
+                with self.subTest(model=model.model_key, detection=detection.names):
                     self.assertFalse(
                         any(
                             exact_name.endswith(("-", "_"))
-                            for exact_name in detection.detection.exact_names
+                            for exact_name in detection.exact_names
                         )
                     )
-                    for prefix in detection.detection.prefixes:
+                    for prefix in detection.prefixes:
                         self.assertIn(prefix, source_prefixes)
 
     def test_official_phomemo_supported_detections_are_exact_aliases(self) -> None:
@@ -890,9 +1095,9 @@ class DevicesModelsTests(unittest.TestCase):
             if model.model_key not in exact_alias_models:
                 continue
             for detection in model.detections:
-                with self.subTest(model=model.model_key, detection=detection.name):
-                    self.assertEqual(detection.detection.prefixes, ())
-                    self.assertTrue(detection.detection.exact_names)
+                with self.subTest(model=model.model_key, detection=detection.names):
+                    self.assertEqual(detection.prefixes, ())
+                    self.assertTrue(detection.exact_names)
 
     def test_phomemo_m02d_m02e_and_p3100_source_status(self) -> None:
         for name in ("M02D", "M02E", "MR2", "M02A", "KP-Q1"):
@@ -940,23 +1145,16 @@ class DevicesModelsTests(unittest.TestCase):
         m110 = self.catalog.detect_device("M110")
         m120 = self.catalog.detect_device("M120")
 
-        self.assertIsNone(m110)
-        self.assertIsNone(m120)
-        self.assertEqual(
-            _model_keys(self.catalog.detect_model("M110")),
-            {"phomemo_m110", "printmaster_m110"},
-        )
-        self.assertEqual(
-            _model_keys(self.catalog.detect_model("M120")),
-            {"phomemo_m110", "printmaster_m120"},
-        )
+        self.assertEqual(m110.model_key, "printmaster_m110")
+        self.assertEqual(m120.model_key, "printmaster_m120")
         self.assertEqual(
             _model_keys(self.catalog.detect_model("M220")),
-            {"phomemo_m220"},
+            {"unsupported_printmaster_m200_series"},
         )
-        m220_prefix = _single_match(self.catalog.detect_model("M220-ABCD"))
-        self.assertIsInstance(m220_prefix, SupportedModelMatch)
-        self.assertEqual(m220_prefix.model.model_key, "phomemo_m220")
+        self.assertFalse(any(
+            match.model.model_key.startswith("phomemo_")
+            for match in self.catalog.detect_model("M220-ABCD")
+        ))
         self.assertEqual(
             _model_keys(self.catalog.detect_model("P12")),
             {
@@ -985,7 +1183,7 @@ class DevicesModelsTests(unittest.TestCase):
             self.assertEqual(match.model.model_key, model_key)
             self.assertEqual(match.profile.profile_key, "printmaster_m_384")
             self.assertEqual(
-                match.model.origin_app_packages,
+                match.model.origin_ids,
                 ("com.project.aimotech.printmaster",),
             )
 
@@ -1009,7 +1207,7 @@ class DevicesModelsTests(unittest.TestCase):
             assert isinstance(match, UnsupportedModelMatch)
             self.assertEqual(match.model.model_key, model_key)
             self.assertEqual(
-                match.model.origin_app_packages,
+                match.model.origin_ids,
                 ("com.project.aimotech.printmaster",),
             )
 
@@ -1020,14 +1218,14 @@ class DevicesModelsTests(unittest.TestCase):
         funny_td = next(
             detection
             for detection in funny_model.detections
-            if detection.name == "TD-11308"
+            if "TD-11308" in detection.names
         )
 
         self.assertIsInstance(match, UnsupportedModelMatch)
         assert isinstance(match, UnsupportedModelMatch)
         self.assertEqual(match.model.model_key, "unsupported_funny_lx_type1")
-        self.assertEqual(funny_td.detection.exact_names, ("TD-11308",))
-        self.assertEqual(funny_td.detection.prefixes, ())
+        self.assertIn("TD-11308", funny_td.exact_names)
+        self.assertEqual(funny_td.prefixes, ())
         self.assertIsInstance(suffix_match, SupportedModelMatch)
         assert isinstance(suffix_match, SupportedModelMatch)
         self.assertEqual(suffix_match.model.model_key, "pocket_printer")
@@ -1061,7 +1259,7 @@ class DevicesModelsTests(unittest.TestCase):
                 self.assertIsInstance(match, SupportedModelMatch)
                 assert isinstance(match, SupportedModelMatch)
                 self.assertEqual(match.model.model_key, model_key)
-                self.assertEqual(match.model.origin_app_packages, ("com.bes.print.insta",))
+                self.assertEqual(match.model.origin_ids, ("com.bes.print.insta",))
                 self.assertEqual(match.profile.profile_key, "instaprint_ctp500")
                 self.assertEqual(match.profile.protocol_default.type, ProtocolFamily.INSTAPRINT_CORE)
                 self.assertEqual(
@@ -1073,7 +1271,6 @@ class DevicesModelsTests(unittest.TestCase):
         expectations = {
             "CoreLargePrint": "unsupported_instaprint_ctp100lg_corelargeprint",
             "Pro Printer": "unsupported_instaprint_ctp100lg_corelargeprint",
-            "Label Printer": "unsupported_instaprint_ctp800bd_label",
         }
         for name, model_key in expectations.items():
             with self.subTest(name=name):
@@ -1081,7 +1278,14 @@ class DevicesModelsTests(unittest.TestCase):
                 self.assertIsInstance(match, UnsupportedModelMatch)
                 assert isinstance(match, UnsupportedModelMatch)
                 self.assertEqual(match.model.model_key, model_key)
-                self.assertEqual(match.model.origin_app_packages, ("com.bes.print.insta",))
+                self.assertEqual(match.model.origin_ids, ("com.bes.print.insta",))
+
+        label_matches = self.catalog.detect_model("Label Printer")
+        self.assertEqual(
+            _model_keys(label_matches),
+            {"label_printer", "unsupported_instaprint_ctp800bd_label"},
+        )
+        self.assertIsNone(self.catalog.detect_device("Label Printer"))
 
     def test_yhk_is_explicit_toprint_instaprint_conflict(self) -> None:
         matches = self.catalog.detect_model("YHK")
@@ -1326,9 +1530,8 @@ class DevicesModelsTests(unittest.TestCase):
                 self.assertEqual(resolved.profile_key, profile_key)
                 self.assertEqual(resolved.protocol_family, ProtocolFamily.TINY)
 
-    def test_tiny_spacing_and_alias_corner_cases_still_resolve(self) -> None:
+    def test_tiny_alias_corner_cases_still_resolve(self) -> None:
         expected = {
-            " X101H-ABCD": ("x101h", ProtocolFamily.TINY),
             "X101H-ABCD": ("x101h", ProtocolFamily.TINY),
             "K06": ("v5g_small_203", ProtocolFamily.V5G),
             "X2": ("v5x", ProtocolFamily.V5X),
@@ -1340,6 +1543,13 @@ class DevicesModelsTests(unittest.TestCase):
                 self.assertIsNotNone(resolved)
                 self.assertEqual(resolved.profile_key, profile_key)
                 self.assertEqual(resolved.protocol_family, family)
+
+        self.assertIsNone(
+            self.catalog.detect_device(
+                " X101H-ABCD",
+                "AA:BB:CC:DD:EE:58",
+            )
+        )
 
     def test_case_insensitive_fallback_still_detects_lowercase_names(self) -> None:
         resolved = self.catalog.detect_device("sc03h-abcd")
@@ -1361,39 +1571,37 @@ class DevicesModelsTests(unittest.TestCase):
             "PPA2H_1234": ("luck_a2h", ProtocolFamily.LUCK_NORMAL, None, 576),
             "PPA2L_1234": ("luck_ppa2l", ProtocolFamily.LUCK_NORMAL, "lujiang_normal", 384),
             "PPA2LH_1234": ("luck_ppa2lh", ProtocolFamily.LUCK_NORMAL, "lujiang_normal_h", 576),
-            "A40_1234": ("luck_a40", ProtocolFamily.LUCK_NORMAL_A4, None, 1728),
-            "APA40_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
-            "APA42_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
-            "APA43_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
-            "APA41_1234": ("luck_lujiang_a4_dense", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
-            "APA49_1234": ("luck_lujiang_a4_dense", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
-            "E49_1234": ("luck_lujiang_a4_dense", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1728),
+            "A40_1234": ("luck_a40", ProtocolFamily.LUCK_NORMAL_A4, None, 1648),
+            "APA40_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
+            "APA42_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
+            "APA43_1234": ("luck_lujiang_a4", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
+            "APA41_1234": ("luck_apa41", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
+            "APA49_1234": ("luck_lujiang_a4_dense", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
+            "E49_1234": ("luck_lujiang_a4_dense", ProtocolFamily.LUCK_NORMAL_A4, "lujiang_a4", 1648),
             "APA49H_1234": ("luck_a49h", ProtocolFamily.LUCK_NORMAL_A4, "a49h", 2496),
-            "ITP05_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "DP_ITP05_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "TPA46_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "DP_A4_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "DP-A4_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "DP_8038_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1728),
-            "ITP06_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1728),
-            "DP_ITP06_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1728),
-            "TPA46Pro_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1728),
-            "APA46Y_1234": ("luck_a4_compressed_tattoo_96", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1728),
-            "APL86_1234": ("luck_apl86", ProtocolFamily.LUCK_NORMAL_A4, "apl86", 1728),
+            "ITP05_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "DP_ITP05_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "TPA46_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "DP_A4_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "DP-A4_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "DP_8038_1234": ("luck_a4_compressed_tattoo", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64", 1648),
+            "ITP06_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1648),
+            "DP_ITP06_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1648),
+            "TPA46Pro_1234": ("luck_a4_compressed_tattoo_96_dense", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1648),
+            "APA46Y_1234": ("luck_a4_compressed_tattoo_96", ProtocolFamily.LUCK_NORMAL_A4, "a4_tattoo_64_endline96", 1648),
+            "APL86_1234": ("luck_apl86", ProtocolFamily.LUCK_NORMAL_A4, "apl86", 1648),
             "APL86H_1234": ("luck_apl86h", ProtocolFamily.LUCK_NORMAL_A4, "apl86", 2496),
-            "U8_1234": ("luck_u8", ProtocolFamily.LUCK_NORMAL_A4, "u8", 1728),
-            "D80-1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
-            "D80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
-            "DP_D80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
-            "DP-D80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
-            "E80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
-            "CASA-01_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1728),
+            "U8_1234": ("luck_u8", ProtocolFamily.LUCK_NORMAL_A4, "u8", 1648),
+            "DP_D80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1648),
+            "DP-D80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1648),
+            "E80_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1648),
+            "CASA-01_1234": ("luck_d80", ProtocolFamily.LUCK_NORMAL_A4, "d80", 1648),
             "DP_D80H_1234": ("luck_d80h", ProtocolFamily.LUCK_NORMAL_A4, "d80h", 2496),
             "DP_A80H_1234": ("luck_a80h_way1", ProtocolFamily.LUCK_NORMAL_A4, "a80h_way1", 2496),
             "QIRUI_Q1_1234": ("luck_qirui_q1", ProtocolFamily.LUCK_NORMAL, "qirui_q1", 384),
             "QIRUI_Q2_1234": ("luck_qirui_q2", ProtocolFamily.LUCK_NORMAL, "qirui_q2", 576),
-            "LuckP_A41_1234": ("luck_a41_luckp", ProtocolFamily.LUCK_NORMAL_A4, "luckp_a41", 1728),
-            "LuckP_A42_1234": ("luck_a42_luckp", ProtocolFamily.LUCK_NORMAL_A4, "luckp_a42", 1728),
+            "LuckP_A41_1234": ("luck_a41_luckp", ProtocolFamily.LUCK_NORMAL_A4, "luckp_a41", 1616),
+            "LuckP_A42_1234": ("luck_a42_luckp", ProtocolFamily.LUCK_NORMAL_A4, "luckp_a42", 1616),
         }
 
         for name, (profile_key, family, protocol_variant, width) in expected.items():
@@ -1407,6 +1615,8 @@ class DevicesModelsTests(unittest.TestCase):
                 if profile_key in {
                     "luck_lujiang_a4",
                     "luck_lujiang_a4_dense",
+                    "luck_apa41",
+                    "luck_a42_luckp",
                     "luck_a49h",
                     "luck_a4_compressed_tattoo",
                     "luck_a4_compressed_tattoo_96",
@@ -1421,6 +1631,14 @@ class DevicesModelsTests(unittest.TestCase):
                     self.assertEqual(resolved.image_pipeline.encoding, ImageEncoding.LUCK_NORMAL_COMPRESSED)
                 else:
                     self.assertEqual(resolved.image_pipeline.encoding, ImageEncoding.LUCK_NORMAL_RAW)
+
+        for name in ("D80-1234", "D80_1234"):
+            with self.subTest(name=name):
+                self.assertIsNone(self.catalog.detect_device(name))
+                self.assertEqual(
+                    _model_keys(self.catalog.detect_model(name)),
+                    {"luck_d80", "unsupported_printmaster_m8_series"},
+                )
 
     def test_luck_types_are_not_advertised_name_matchers(self) -> None:
         for name in (

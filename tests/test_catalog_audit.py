@@ -88,17 +88,17 @@ class CatalogAuditTests(unittest.TestCase):
         models = [
             {
                 "model_key": "generic",
-                "detections": [{"name": "FOO", "detection": {"prefixes": ["FOO"]}}],
+                "detections": [{"prefixes": ["FOO"]}],
                 "profile_key": "base",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.generic"],
+                "origin_ids": ["com.example.generic"],
             },
             {
                 "model_key": "specific",
-                "detections": [{"name": "FOO", "detection": {"prefixes": ["FOO"]}}],
+                "detections": [{"prefixes": ["FOO"]}],
                 "profile_key": "specific_profile",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.generic"],
+                "origin_ids": ["com.example.generic"],
             },
         ]
 
@@ -117,22 +117,58 @@ class CatalogAuditTests(unittest.TestCase):
             {"generic", "specific"},
         )
 
+    def test_manual_only_model_does_not_require_automatic_reachability(self) -> None:
+        profiles = [_profile_payload("manual")]
+        models = [{
+            "model_key": "manual",
+            "profile_key": "manual",
+            "marketing_names": ["Manual device"],
+            "detections": [],
+            "origin_ids": ["com.example.manual"],
+        }]
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path = Path(tmp) / "profiles.json"
+            model_path = Path(tmp) / "models.json"
+            profile_path.write_text(json.dumps(profiles), encoding="utf-8")
+            model_path.write_text(json.dumps(models), encoding="utf-8")
+            report = self.tool.generate_report(profile_path=profile_path, model_path=model_path)
+        self.assertEqual(report["errors"], [])
+
+    def test_named_unsupported_entry_without_bluetooth_rules_is_not_unreachable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path = Path(tmp) / "profiles.json"
+            model_path = Path(tmp) / "models.json"
+            unsupported_path = Path(tmp) / "unsupported.json"
+            profile_path.write_text("[]", encoding="utf-8")
+            model_path.write_text("[]", encoding="utf-8")
+            unsupported_path.write_text(json.dumps([{
+                "model_key": "named_only",
+                "marketing_names": ["Named only"],
+                "detections": [],
+                "origin_ids": ["com.example.manual"],
+            }]), encoding="utf-8")
+            report = self.tool.generate_report(
+                profile_path=profile_path, model_path=model_path,
+                unsupported_model_path=unsupported_path,
+            )
+        self.assertEqual(report["errors"], [])
+
     def test_catalog_audit_detects_mergeable_model_body(self) -> None:
         profiles = [_profile_payload("base")]
         models = [
             {
                 "model_key": "first",
-                "detections": [{"name": "FOO", "detection": {"prefixes": ["FOO"]}}],
+                "detections": [{"prefixes": ["FOO"]}],
                 "profile_key": "base",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.source"],
+                "origin_ids": ["com.example.source"],
             },
             {
                 "model_key": "second",
-                "detections": [{"name": "BAR", "detection": {"prefixes": ["BAR"]}}],
+                "detections": [{"prefixes": ["BAR"]}],
                 "profile_key": "base",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.other_source"],
+                "origin_ids": ["com.example.other_source"],
             },
         ]
 
@@ -147,6 +183,85 @@ class CatalogAuditTests(unittest.TestCase):
         errors = [error for error in report["errors"] if error["kind"] == "mergeable_model_body"]
         self.assertEqual(errors, [{"kind": "mergeable_model_body", "model_keys": ["first", "second"]}])
 
+    def test_exact_supported_name_can_override_an_unsupported_prefix(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path, model_path, unsupported_path = (
+                Path(tmp) / name for name in ("profiles.json", "models.json", "unsupported.json")
+            )
+            profile_path.write_text(json.dumps([_profile_payload("base")]), encoding="utf-8")
+            model_path.write_text(json.dumps([{
+                "model_key": "known", "profile_key": "base",
+                "detections": [{"exact_names": ["ABC"]}],
+                "origin_ids": ["com.example.known"],
+            }]), encoding="utf-8")
+            unsupported_path.write_text(json.dumps([{
+                "model_key": "unknown_suffix",
+                "detections": [{"prefixes": ["ABC"]}],
+                "origin_ids": ["com.example.unknown"],
+            }]), encoding="utf-8")
+            report = self.tool.generate_report(
+                profile_path=profile_path, model_path=model_path,
+                unsupported_model_path=unsupported_path,
+            )
+            self.assertEqual(report["errors"], [])
+            # A genuinely shadowed unsupported exact name remains an error.
+            unsupported_path.write_text(json.dumps([{
+                "model_key": "shadowed", "detections": [{"exact_names": ["ABC"]}],
+                "origin_ids": ["com.example.unknown"],
+            }]), encoding="utf-8")
+            report = self.tool.generate_report(
+                profile_path=profile_path, model_path=model_path,
+                unsupported_model_path=unsupported_path,
+            )
+            self.assertTrue(any(error["kind"] == "unsupported_model_matches_supported_model"
+                                for error in report["errors"]))
+
+    def test_catalog_audit_detects_mergeable_detection_objects(self) -> None:
+        profiles = [_profile_payload("base")]
+        models = [
+            {
+                "model_key": "demo",
+                "detections": [
+                    {"exact_names": ["FOO"]},
+                    {"prefixes": ["BAR"]},
+                    {"prefixes": ["QUX"], "excluded_prefixes": ["QUX Pro"]},
+                    {"prefixes": ["ZIP"], "excluded_prefixes": ["ZIP Max"]},
+                    {"prefixes": ["BAR"], "substrings": ["PRO"], "all_of": True},
+                    {"prefixes": ["BAZ"], "substrings": ["MAX"], "all_of": True},
+                ],
+                "profile_key": "base",
+                "protocol_override": {"type": "tiny"},
+                "origin_ids": ["com.example.source"],
+            },
+        ]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            profile_path = Path(tmp) / "profiles.json"
+            model_path = Path(tmp) / "models.json"
+            profile_path.write_text(json.dumps(profiles), encoding="utf-8")
+            model_path.write_text(json.dumps(models), encoding="utf-8")
+
+            report = self.tool.generate_report(
+                profile_path=profile_path,
+                model_path=model_path,
+            )
+
+        errors = [
+            error
+            for error in report["errors"]
+            if error["kind"] == "mergeable_detection_objects"
+        ]
+        self.assertEqual(
+            errors,
+            [
+                {
+                    "kind": "mergeable_detection_objects",
+                    "model_key": "demo",
+                    "detection_indexes": [0, 1],
+                }
+            ],
+        )
+
     def test_catalog_audit_allows_declared_detection_ambiguity_group(self) -> None:
         profiles = [
             _profile_payload("first_profile"),
@@ -156,18 +271,18 @@ class CatalogAuditTests(unittest.TestCase):
         models = [
             {
                 "model_key": "first",
-                "detections": [{"name": "FOO", "detection": {"exact_names": ["FOO"]}}],
+                "detections": [{"exact_names": ["FOO"]}],
                 "profile_key": "first_profile",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.source"],
+                "origin_ids": ["com.example.source"],
                 "detection_ambiguity_group": "foo_protocol",
             },
             {
                 "model_key": "second",
-                "detections": [{"name": "FOO", "detection": {"exact_names": ["FOO"]}}],
+                "detections": [{"exact_names": ["FOO"]}],
                 "profile_key": "second_profile",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.source"],
+                "origin_ids": ["com.example.source"],
                 "detection_ambiguity_group": "foo_protocol",
             },
         ]
@@ -190,17 +305,17 @@ class CatalogAuditTests(unittest.TestCase):
         models = [
             {
                 "model_key": "supported",
-                "detections": [{"name": "FOO", "detection": {"prefixes": ["FOO"]}}],
+                "detections": [{"prefixes": ["FOO"]}],
                 "profile_key": "base",
                 "protocol_override": {"type": "tiny"},
-                "origin_app_packages": ["com.example.supported"],
+                "origin_ids": ["com.example.supported"],
             },
         ]
         unsupported_models = [
             {
                 "model_key": "unsupported",
-                "detections": [{"name": "FOO", "detection": {"prefixes": ["FOO"]}}],
-                "origin_app_packages": [],
+                "detections": [{"prefixes": ["FOO"]}],
+                "origin_ids": ["com.example.unsupported"],
             },
         ]
 

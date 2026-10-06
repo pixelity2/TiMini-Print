@@ -20,8 +20,13 @@ class BleTransportProfile:
     preferred_service_uuid: str = ""
     preferred_write_char_uuid: str = ""
     notify_char_uuid: str = ""
+    # A separate runtime flow-control channel, not a printer reply stream.
+    control_notify_char_uuid: str = ""
+    # Subscribe every notify/indicate characteristic in these services.
+    notify_service_uuids: tuple[str, ...] = ()
     prefer_generic_notify: bool = False
     flow_controlled_standard_write: bool = False
+    flow_resume_timeout_s: float | None = None
     bulk_write: BleBulkWriteProfile | None = None
     # Some BLE writers need a smaller application chunk than the reported ATT
     # payload for write-without-response transfers.
@@ -30,9 +35,24 @@ class BleTransportProfile:
 
 _FALLBACK_PROFILE = BleTransportProfile()
 
+_TINY_TRANSPORT_PROFILE = BleTransportProfile(
+    standard_chunk_cap=512,
+    prefer_generic_notify=True,
+    flow_controlled_standard_write=True,
+    flow_resume_timeout_s=600.0,
+)
+
+_ELEPH_TRANSPORT_PROFILE = BleTransportProfile(
+    preferred_service_uuid="000018f0-0000-1000-8000-00805f9b34fb",
+    preferred_write_char_uuid="00002af1-0000-1000-8000-00805f9b34fb",
+    notify_char_uuid="00002af0-0000-1000-8000-00805f9b34fb",
+    standard_chunk_cap=20,
+    standard_write_delay_ms=30,
+)
+
 _PROFILES = {
-    ProtocolFamily.TINY: BleTransportProfile(standard_chunk_cap=512),
-    ProtocolFamily.TINY_PREFIXED: BleTransportProfile(standard_chunk_cap=512),
+    ProtocolFamily.TINY: _TINY_TRANSPORT_PROFILE,
+    ProtocolFamily.TINY_PREFIXED: _TINY_TRANSPORT_PROFILE,
     ProtocolFamily.V5G: BleTransportProfile(
         prefer_generic_notify=True,
         standard_chunk_cap=56 * 8,
@@ -57,6 +77,7 @@ _PROFILES = {
     ProtocolFamily.PHOMEMO_ESC: BleTransportProfile(
         preferred_service_uuid="0000ff00-0000-1000-8000-00805f9b34fb",
         preferred_write_char_uuid="0000ff02-0000-1000-8000-00805f9b34fb",
+        prefer_generic_notify=True,
         standard_chunk_cap=128,
         standard_write_delay_ms=20,
     ),
@@ -66,13 +87,13 @@ _PROFILES = {
         standard_chunk_cap=20,
         standard_write_delay_ms=10,
     ),
-    ProtocolFamily.ELEPH_HPRT_ESC: BleTransportProfile(
+    ProtocolFamily.TOPRINT_HPRT_ESC: BleTransportProfile(
         standard_chunk_cap=180,
         standard_write_delay_ms=10,
     ),
-    ProtocolFamily.ELEPH_TSPL: BleTransportProfile(
-        preferred_service_uuid="000018f0-0000-1000-8000-00805f9b34fb",
-        preferred_write_char_uuid="00002af1-0000-1000-8000-00805f9b34fb",
+    ProtocolFamily.ELEPH_TSPL: _ELEPH_TRANSPORT_PROFILE,
+    ProtocolFamily.ELEPH_ESC: _ELEPH_TRANSPORT_PROFILE,
+    ProtocolFamily.TOPRINT_TSPL: BleTransportProfile(
         standard_chunk_cap=180,
         standard_write_delay_ms=10,
     ),

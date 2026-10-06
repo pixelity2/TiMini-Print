@@ -5,8 +5,8 @@ from dataclasses import dataclass
 from typing import Iterator, Optional, TYPE_CHECKING
 
 from .. import reporting
-from ..printing.runtime.base import PreparedRuntimeContext
-from ..protocol.job import PrinterProtocol, ProtocolJob
+from ..protocol.runtime import RuntimePrintCapabilities
+from ..protocol.job import ProtocolJob
 from ..protocol.types import ImagePipelineConfig
 from ..rendering.converters import PdfRenderer
 from ..rendering.formats import SUPPORTED_DOCUMENT_EXTENSIONS
@@ -30,7 +30,13 @@ class PreparedPageJob:
 
 
 class PrintJobBuilder:
-    """Build printable jobs from files for a resolved ``PrinterDevice``."""
+    """Load/render files and build jobs without opening a printer connection.
+
+    ``settings=None`` uses PrintSettings defaults. The caller must supply a
+    resolved device and any required negotiated capabilities; this builder
+    cannot perform capability negotiation. Prefer ConnectedPrinter's high-level
+    print methods when building for a live session.
+    """
 
     def __init__(
         self,
@@ -39,12 +45,12 @@ class PrintJobBuilder:
         document_renderer: DocumentRenderer | None = None,
         pdf_renderer: PdfRenderer | None = None,
         image_renderer: PrintImageRenderer | None = None,
-        runtime_context: PreparedRuntimeContext = PreparedRuntimeContext(),
+        runtime_capabilities: RuntimePrintCapabilities | None = None,
         reporter: reporting.Reporter | None = None,
     ) -> None:
         self.device = device
         self.settings = settings or PrintSettings()
-        self.runtime_context = runtime_context
+        self.runtime_capabilities = runtime_capabilities
         self._reporter = reporter
         self.document_renderer = document_renderer or DocumentRenderer(
             pdf_renderer=pdf_renderer,
@@ -52,7 +58,13 @@ class PrintJobBuilder:
         )
 
     def build_from_file(self, path: str) -> ProtocolJob:
-        """Load a file, rasterize it, and build one printable protocol job."""
+        """Build a complete document job in memory without sending it.
+
+        Preserves ordered page steps and their completion policy. Missing files
+        raise ``FileNotFoundError``; unsupported extensions and invalid settings
+        or geometry raise ``ValueError``. Decoder/runtime-data errors propagate.
+        Use ``iter_page_jobs()`` when the caller needs to consume jobs incrementally.
+        """
         page_count = 0
         pipeline: ImagePipelineConfig | None = None
         page_jobs: list[ProtocolJob] = []
@@ -90,7 +102,7 @@ class PrintJobBuilder:
                 page,
                 self.device,
                 self.settings,
-                runtime_capabilities=self.runtime_context.capabilities,
+                runtime_capabilities=self.runtime_capabilities,
             )
             raster_set = rendered.raster_set
             if self.settings.debug_row_markers_interval is not None:
@@ -116,11 +128,12 @@ class PrintJobBuilder:
                 raster_set,
                 is_text=rendered.is_text,
                 settings=self.settings,
-                runtime_context=self.runtime_context,
+                runtime_capabilities=self.runtime_capabilities,
                 page_index=page.number,
                 page_count=page_count,
                 page_flow=plan.page_flow,
                 image_pipeline=rendered.image_pipeline,
+                _paper_layout_applied=True,
             )
             yield PreparedPageJob(
                 page_index=page.number,
@@ -130,10 +143,9 @@ class PrintJobBuilder:
             )
 
     def _default_image_pipeline(self) -> ImagePipelineConfig:
-        return PrinterProtocol(self.device).resolve_image_pipeline(
-            image_encoding_override=self.settings.image_encoding_override,
-            pixel_format_override=self.settings.pixel_format_override,
-            runtime_capabilities=self.runtime_context.capabilities,
+        return self.settings.resolve_image_pipeline(
+            self.device,
+            runtime_capabilities=self.runtime_capabilities,
         )
 
     def _validate_input_path(self, path: str) -> None:

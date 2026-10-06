@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import selectors
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, call, patch
@@ -63,6 +65,40 @@ class _QuerySocket(_Socket):
         raise TimeoutError()
 
 
+class _BlockingQuerySocket(_Socket):
+    def __init__(self):
+        super().__init__(fail=False)
+        self._condition = threading.Condition()
+        self._replies = []
+        self.first_sent = threading.Event()
+        self.second_sent = threading.Event()
+
+    def gettimeout(self):
+        return self.timeout
+
+    def sendall(self, data):
+        with self._condition:
+            self.sent.append(bytes(data))
+            if len(self.sent) == 1:
+                self.first_sent.set()
+            elif len(self.sent) == 2:
+                self.second_sent.set()
+            self._condition.notify_all()
+
+    def recv(self, _size):
+        with self._condition:
+            if not self._replies:
+                self._condition.wait(timeout=0.1)
+            if self._replies:
+                return self._replies.pop(0)
+        raise TimeoutError()
+
+    def queue_reply(self, reply):
+        with self._condition:
+            self._replies.append(bytes(reply))
+            self._condition.notify_all()
+
+
 class _BleNotificationQuerySocket(_Socket):
     def __init__(self, *, can_send_wait: bool = True):
         super().__init__(fail=False)
@@ -82,6 +118,16 @@ class _BleNotificationQuerySocket(_Socket):
     ):
         _ = label, timeout, required
         self.sent.append(bytes(packet))
+        reply = b"ACK"
+        return reply if match(reply) else None
+
+
+class _BleWaitSocket(_Socket):
+    def can_wait_for_notification(self):
+        return True
+
+    def wait_for_notification(self, label, match, *, timeout, required=True):
+        _ = label, timeout, required
         reply = b"ACK"
         return reply if match(reply) else None
 
@@ -107,6 +153,24 @@ class _Reporter:
 
     def debug(self, *, short=None, detail=None, **_kwargs):
         self.debugs.append((short, detail))
+
+
+class _RuntimeControllerSpy:
+    def __init__(self) -> None:
+        self.payloads = []
+        self.received = threading.Event()
+
+    def handle_notification(self, _session, payload):
+        self.payloads.append(bytes(payload))
+        self.received.set()
+
+
+class _FlowRuntimeController:
+    def handle_notification(self, session, payload):
+        if payload == b"pause":
+            session.set_flow_paused(True, payload=payload)
+        elif payload == b"resume":
+            session.set_flow_paused(False, payload=payload)
 
 
 class _Adapter:
@@ -140,6 +204,19 @@ class _BleScanAdapter:
 
 
 class BluetoothBackendConnectTests(unittest.TestCase):
+    def setUp(self) -> None:
+        # These tests control recv() chunks with fake sockets. OS readiness is
+        # covered separately by ClassicReceiveHub's real-socket tests.
+        selector_patch = patch(
+            "timiniprint.transport.bluetooth.classic_receive.selectors"
+        )
+        selector_module = selector_patch.start()
+        self.addCleanup(selector_patch.stop)
+        selector_module.EVENT_READ = selectors.EVENT_READ
+        selector_module.DefaultSelector.return_value.select.return_value = [
+            (None, selectors.EVENT_READ)
+        ]
+
     def test_connection_rejects_job_with_execution_steps(self) -> None:
         endpoint = BluetoothEndpoint(
             name="MXW01",
@@ -320,6 +397,148 @@ class BluetoothBackendConnectTests(unittest.TestCase):
         self.assertEqual(sock.sent, [b"ab", b"cd", b"ef"])
         self.assertGreaterEqual(sleep_mock.call_count, 1)
 
+    def test_write_blocking_classic_waits_for_runtime_flow_resume(self) -> None:
+        reporter = _Reporter()
+        backend = SppBackend(
+            reporter=reporter,
+            classic_flow_resume_timeout_s=0.5,
+        )
+        sock = _Socket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        backend._classic_runtime_controller = _FlowRuntimeController()
+        backend._handle_classic_payload(b"pause")
+        errors = []
+
+        def write() -> None:
+            try:
+                backend._write_blocking(b"abcdef", chunk_size=2, delay_ms=0)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        thread.join(timeout=0.05)
+
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(sock.sent, [])
+
+        backend._handle_classic_payload(b"resume")
+        thread.join(timeout=0.5)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(sock.sent, [b"ab", b"cd", b"ef"])
+        details = [detail for _short, detail in reporter.debugs]
+        self.assertIn("Classic flow pause: 7061757365", details)
+        self.assertIn("Classic flow resume: 726573756d65", details)
+
+    def test_write_blocking_classic_stops_between_chunks(self) -> None:
+        backend = SppBackend(
+            reporter=reporting.DUMMY_REPORTER,
+            classic_flow_resume_timeout_s=0.5,
+        )
+        first_chunk_sent = threading.Event()
+
+        class _PauseAfterFirstChunkSocket(_Socket):
+            def sendall(self, data):
+                super().sendall(data)
+                if len(self.sent) == 1:
+                    backend._classic_runtime_session.set_flow_paused(True)
+                    first_chunk_sent.set()
+
+        sock = _PauseAfterFirstChunkSocket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        errors = []
+
+        def write() -> None:
+            try:
+                backend._write_blocking(b"abcdef", chunk_size=2, delay_ms=0)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        self.assertTrue(first_chunk_sent.wait(timeout=0.2))
+        thread.join(timeout=0.05)
+
+        self.assertTrue(thread.is_alive())
+        self.assertEqual(sock.sent, [b"ab"])
+
+        backend._classic_runtime_session.set_flow_paused(False)
+        thread.join(timeout=0.5)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(errors, [])
+        self.assertEqual(sock.sent, [b"ab", b"cd", b"ef"])
+
+    def test_write_blocking_ble_does_not_use_classic_flow_gate(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        sock = _Socket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.BLE
+        backend._classic_runtime_session.set_flow_paused(True)
+
+        backend._write_blocking(b"abcdef", chunk_size=2, delay_ms=0)
+
+        self.assertEqual(sock.sent, [b"abcdef"])
+
+    def test_write_blocking_classic_flow_wait_times_out(self) -> None:
+        backend = SppBackend(
+            reporter=reporting.DUMMY_REPORTER,
+            classic_flow_resume_timeout_s=0.01,
+        )
+        sock = _Socket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        backend._classic_runtime_controller = _FlowRuntimeController()
+        backend._handle_classic_payload(b"pause")
+
+        with self.assertRaisesRegex(
+            TimeoutError,
+            "Classic Bluetooth flow-control resume",
+        ):
+            backend._write_blocking(b"ab", chunk_size=2, delay_ms=0)
+
+        self.assertEqual(sock.sent, [])
+
+    def test_disconnect_releases_classic_flow_waiter(self) -> None:
+        backend = SppBackend(
+            reporter=reporting.DUMMY_REPORTER,
+            classic_flow_resume_timeout_s=1.0,
+        )
+        sock = _Socket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        backend._classic_runtime_controller = _FlowRuntimeController()
+        backend._handle_classic_payload(b"pause")
+        errors = []
+
+        def write() -> None:
+            try:
+                backend._write_blocking(b"ab", chunk_size=2, delay_ms=0)
+            except Exception as exc:
+                errors.append(exc)
+
+        thread = threading.Thread(target=write)
+        thread.start()
+        backend._disconnect_blocking()
+        thread.join(timeout=0.5)
+
+        self.assertFalse(thread.is_alive())
+        self.assertEqual(len(errors), 1)
+        self.assertRegex(
+            str(errors[0]),
+            "disconnected while waiting for flow-control resume",
+        )
+        self.assertEqual(sock.sent, [])
+
     def test_write_blocking_classic_reports_chunk_progress_for_large_payload(self) -> None:
         reporter = _Reporter()
         backend = SppBackend(reporter=reporter)
@@ -340,6 +559,7 @@ class BluetoothBackendConnectTests(unittest.TestCase):
 
     def test_query_control_packet_blocking_reads_classic_reply(self) -> None:
         backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
         sock = _QuerySocket([b"PPA2L_GY"])
         backend._sock = sock
         backend._connected = True
@@ -352,6 +572,7 @@ class BluetoothBackendConnectTests(unittest.TestCase):
 
     def test_query_control_packet_blocking_stops_when_reply_matches(self) -> None:
         backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
         sock = _QuerySocket([b"O", b"K", b"extra"])
         backend._sock = sock
         backend._connected = True
@@ -364,10 +585,19 @@ class BluetoothBackendConnectTests(unittest.TestCase):
         )
 
         self.assertEqual(reply, b"OK")
-        self.assertEqual(sock._replies, [b"extra"])
+        trailing = backend._wait_for_reply_blocking(
+            "trailing",
+            lambda data: data.endswith(b"extra"),
+            0.1,
+            True,
+        )
+        self.assertIsNotNone(trailing)
+        assert trailing is not None
+        self.assertTrue(trailing.endswith(b"extra"))
 
     def test_query_control_packet_blocking_returns_unmatched_reply_at_timeout(self) -> None:
         backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
         sock = _QuerySocket([b"B", b"A", b"D"])
         backend._sock = sock
         backend._connected = True
@@ -381,6 +611,54 @@ class BluetoothBackendConnectTests(unittest.TestCase):
 
         self.assertEqual(reply, b"BAD")
 
+    def test_query_control_packet_blocking_serializes_classic_transactions(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
+        sock = _BlockingQuerySocket()
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        replies = {}
+
+        first = threading.Thread(
+            target=lambda: replies.setdefault(
+                "first",
+                backend._query_control_packet_blocking(
+                    b"Q1",
+                    0.5,
+                    lambda data: data == b"R1",
+                ),
+            )
+        )
+        second = threading.Thread(
+            target=lambda: replies.setdefault(
+                "second",
+                backend._query_control_packet_blocking(
+                    b"Q2",
+                    0.5,
+                    lambda data: data == b"R2",
+                ),
+            )
+        )
+        first.start()
+        self.assertTrue(sock.first_sent.wait(0.2))
+        second.start()
+        try:
+            self.assertFalse(sock.second_sent.wait(0.05))
+            sock.queue_reply(b"R1")
+            self.assertTrue(sock.second_sent.wait(0.2))
+            sock.queue_reply(b"R2")
+        finally:
+            sock.queue_reply(b"R1")
+            sock.queue_reply(b"R2")
+            first.join(timeout=1.0)
+            second.join(timeout=1.0)
+
+        self.assertFalse(first.is_alive())
+        self.assertFalse(second.is_alive())
+        self.assertEqual(sock.sent, [b"Q1", b"Q2"])
+        self.assertEqual(replies, {"first": b"R1", "second": b"R2"})
+
     def test_can_query_control_packet_distinguishes_classic_and_ble(self) -> None:
         backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
         backend._sock = _Socket()
@@ -390,6 +668,82 @@ class BluetoothBackendConnectTests(unittest.TestCase):
 
         backend._transport = DeviceTransport.BLE
         self.assertFalse(backend.can_query_control_packet())
+
+    def test_wait_for_reply_blocking_reads_classic_without_sending(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
+        sock = _QuerySocket([b"A", b"CK", b"extra"])
+        backend._sock = sock
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+
+        self.assertTrue(backend.can_wait_for_reply())
+        reply = backend._wait_for_reply_blocking(
+            "completion",
+            lambda data: data == b"ACK",
+            0.1,
+            True,
+        )
+
+        self.assertEqual(reply, b"ACK")
+        self.assertEqual(sock.sent, [])
+        trailing = backend._wait_for_reply_blocking(
+            "trailing",
+            lambda data: data.endswith(b"extra"),
+            0.1,
+            True,
+        )
+        self.assertIsNotNone(trailing)
+        assert trailing is not None
+        self.assertTrue(trailing.endswith(b"extra"))
+
+    def test_classic_receive_hub_forwards_payloads_to_runtime_controller(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
+        backend._sock = _QuerySocket([b"err:\x02."])
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        controller = _RuntimeControllerSpy()
+
+        backend._attach_runtime_controller_blocking(controller, 0.1)
+
+        self.assertTrue(controller.received.wait(0.2))
+        self.assertEqual(controller.payloads, [b"err:\x02."])
+
+    def test_classic_runtime_replacement_and_detach(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        self.addCleanup(backend._stop_classic_receive_hub)
+        backend._sock = _QuerySocket([])
+        backend._connected = True
+        backend._transport = DeviceTransport.CLASSIC
+        first, selected = _RuntimeControllerSpy(), _RuntimeControllerSpy()
+        selected.payloads.append(b"negotiated state")
+
+        backend._attach_runtime_controller_blocking(first, 0.1)
+        backend._handle_classic_payload(b"identity")
+        backend._attach_runtime_controller_blocking(selected, 0.1)
+        backend._handle_classic_payload(b"status")
+        backend._attach_runtime_controller_blocking(None, 0.1)
+        backend._handle_classic_payload(b"after detach")
+
+        self.assertEqual(first.payloads, [b"identity"])
+        self.assertEqual(selected.payloads, [b"negotiated state", b"status"])
+
+    def test_wait_for_reply_blocking_delegates_ble_notification_wait(self) -> None:
+        backend = SppBackend(reporter=reporting.DUMMY_REPORTER)
+        backend._sock = _BleWaitSocket()
+        backend._connected = True
+        backend._transport = DeviceTransport.BLE
+
+        self.assertTrue(backend.can_wait_for_reply())
+        reply = backend._wait_for_reply_blocking(
+            "completion",
+            lambda data: data == b"ACK",
+            0.1,
+            True,
+        )
+
+        self.assertEqual(reply, b"ACK")
 
     def test_ble_notification_query_capability_requires_socket_support(self) -> None:
         backend = SppBackend(reporter=reporting.DUMMY_REPORTER)

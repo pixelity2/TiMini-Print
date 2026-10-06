@@ -1,24 +1,35 @@
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Protocol
 
 from ...protocol.runtime import RuntimePrintCapabilities
 
 if TYPE_CHECKING:
-    from ...protocol import ProtocolStep
+    from ...devices import PrinterDevice
+    from ...protocol import ProtocolJob, ProtocolStep
 
 
 @dataclass(frozen=True)
-class PreparedRuntimeContext:
-    """Prepared live-session state reused by later protocol job builds."""
+class PreparedPrinter:
+    """Complete result of connection preparation, never a provisional device.
 
+    The device and capability snapshot are immutable print inputs. The
+    controller owns mutable session state and may be absent for stateless
+    protocols. A preparation which selects another family must also supply its
+    prepared controller, including any negotiated state needed by that family.
+    """
+
+    device: "PrinterDevice"
     runtime_controller: "RuntimeController | None" = None
     capabilities: RuntimePrintCapabilities | None = None
 
 
 class RuntimeSessionApi(Protocol):
+    def report_status(self, message: str) -> None: ...
+
     def report_debug(self, message: str) -> None: ...
 
     def report_warning(self, *, short: str, detail: str) -> None: ...
@@ -26,7 +37,10 @@ class RuntimeSessionApi(Protocol):
     def set_flow_paused(self, paused: bool, *, payload: bytes = b"") -> None: ...
 
     def can_send_control_packet(self) -> bool: ...
+    def can_observe_replies(self) -> bool: ...
+    def can_observe_control_notifications(self) -> bool: ...
     def can_query_control_packet(self) -> bool: ...
+    def can_wait_for_reply(self) -> bool: ...
     def can_wait_for_notification(self) -> bool: ...
     def can_send_control_packet_wait_notification(self) -> bool: ...
     def can_send_standard_payload(self) -> bool: ...
@@ -40,6 +54,15 @@ class RuntimeSessionApi(Protocol):
         *,
         timeout: float = 1.0,
         reply_complete: Callable[[bytes], bool] | None = None,
+    ) -> bytes | None: ...
+
+    async def wait_for_reply(
+        self,
+        label: str,
+        match: Callable[[bytes], bool],
+        *,
+        timeout: float,
+        required: bool = True,
     ) -> bytes | None: ...
 
     async def wait_for_notification(
@@ -67,8 +90,12 @@ class RuntimeSessionApi(Protocol):
 
 
 class RuntimeController:
-    def adopt_previous(self, previous: "RuntimeController | None") -> None:
-        return None
+    @asynccontextmanager
+    async def job_scope(
+        self, session: RuntimeSessionApi, job: ProtocolJob, *, timeout: float,
+    ) -> AsyncIterator[None]:
+        """Scope runtime state around one send and its completion, including failures."""
+        yield
 
     async def initialize_connection(
         self,
@@ -104,13 +131,37 @@ class RuntimeController:
     ) -> bool:
         return False
 
-    async def probe_capabilities(self, session: RuntimeSessionApi, *, timeout: float) -> None:
-        return None
+    async def prepare(
+        self,
+        device: "PrinterDevice",
+        session: RuntimeSessionApi,
+        *,
+        timeout: float,
+    ) -> PreparedPrinter:
+        """Resolve all print inputs and select the controller for this connection.
 
-    def runtime_capabilities(self) -> RuntimePrintCapabilities | None:
-        return None
+        Called once before publishing a ConnectedPrinter, not during sending.
+        Family-specific bootstrap may return a different family/controller;
+        the open transport must remain compatible with the selected device.
+        """
+        return PreparedPrinter(device, self)
 
     def handle_notification(self, session: RuntimeSessionApi, payload: bytes) -> None:
+        return None
+
+    def handle_control_notification(self, session: RuntimeSessionApi, payload: bytes) -> None:
+        """Receive a dedicated BLE control channel, separate from printer replies."""
+        return None
+
+    async def before_write(
+        self, session: RuntimeSessionApi, *, size: int, timeout: float,
+    ) -> None:
+        """Reserve permission immediately before each physical BLE write.
+
+        Called after chunking, for standard, control-packet and bulk sends.
+        Returning permits exactly one write; raising prevents that write.
+        A failed physical write must abort sending, not refund/retry a credit.
+        """
         return None
 
     def debug_snapshot(self) -> dict[str, Any]:

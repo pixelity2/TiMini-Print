@@ -10,7 +10,7 @@ Catalog data lives in `timiniprint/data`:
 - `printer_models_unsupported.json`: known-but-not-implemented models
 - `printer_profiles.json`: shared printable parameter recipes
 - `printer_paper_presets.json`: reusable paper/render geometry presets
-- `origin_apps.json`: Android package to human app name mapping
+- `origins.json`: stable source ID to human-readable source name mapping
 
 `PrinterCatalog.load()` loads all of these files together and validates cross-references.
 
@@ -19,15 +19,24 @@ Catalog data lives in `timiniprint/data`:
 A supported model entry represents a source-backed printer model that TiMini can print with. It contains:
 
 - `model_key`: stable public model key used by CLI/configs/manual selection
-- optional `marketing_name`: README-only product/store/manual name
-- `detections`: Bluetooth names, prefixes, and optional MAC suffix filters
-- `origin_app_packages`: source app package names
+- optional `marketing_names`: product/store/manual aliases
+- optional `identity_names`: exact printer-reported names and protocol aliases, not Bluetooth detection rules
+- `detections`: Bluetooth matching rules and optional aliases associated with each rule
+- `origin_ids`: required, non-empty list of source IDs
 - `profile_key`: shared printable profile recipe
 - optional `protocol_override`, `image_pipeline_override`, and runtime override fields
 
-Several model entries may point to the same profile when they use the same protocol recipe. If two source apps use the same advertised Bluetooth name for different protocols or values, keep both variants explicit and let automatic detection stay conservative.
+Several model entries may point to the same profile when they use the same protocol recipe. If two sources use the same advertised Bluetooth name for different protocols or values, keep both variants explicit and let automatic detection stay conservative.
 
-`marketing_name` is presentation metadata only. It must not be used as a Bluetooth detection trigger, CLI alias, GUI selector, or routing hint.
+Marketing names never trigger automatic Bluetooth detection. They are public catalog names, so they are shown in model inventories and can be used for explicit CLI/GUI selection.
+
+`identity_names` is used only after a protocol identity query. The catalog's
+`device_from_identity(identity, origin_id=...)` performs case-insensitive exact
+matching within the specified source, without trimming or using scan-name
+heuristics. Protocol decoding/normalization belongs to the family. An unknown
+or ambiguous identity raises `ValueError`; it never selects the first row.
+Identity aliases do not automatically appear in the public model list. Add
+them to `marketing_names` too when they are useful public selection names.
 
 ## Unsupported Models
 
@@ -41,19 +50,104 @@ Use unsupported entries to:
 
 `profile_key_prediction`, when present, is a future extraction/grouping hint. It is not an implemented profile key and must not route hardware to a protocol.
 
+## Sources
+
+Every supported and unsupported catalog model must have a non-empty `origin_ids`
+list. A source may be an application, an SDK, or manufacturer documentation;
+it does not have to be an Android app. IDs are opaque, stable strings. Existing
+Android package names remain valid IDs, without implying a package-name format
+for other sources. Each built-in ID must have a display name in `origins.json`.
+
+Sources describe a model variant; they are not extra detection rules. If a name
+is ambiguous, show the candidates with their source labels and let the user
+select a `model_key`, using the existing model-selection flow:
+
+```python
+for match in catalog.detect_model(bluetooth_name):
+    model = match.model
+    print(model.model_key, catalog.origin_names(model.origin_ids))
+```
+
+`PrinterDevice.origin_ids` retains the selected model's sources, including after
+exporting and importing a model-based printer config. A raw profile-based device
+has no model attribution and may have an empty tuple. Custom catalogs without a
+display-name registry show their source IDs directly.
+
+### API migration
+
+Integrators must rename `origin_app_packages` to `origin_ids` and
+`PrinterCatalog.origin_app_names(...)` to `PrinterCatalog.origin_names(...)`.
+The constructor's mapping argument is also `origin_names`; `load()` accepts
+`origin_path` instead of `origin_app_path`. The registry is now `origins.json`.
+No aliases for the old names are provided. Update consumers before advancing
+their backend revision. Existing model-based printer config files need no
+migration: they store `model_key`, not source metadata.
+
 ## Detection Rules
 
-Each model has named detections. The displayed/public model name is attached to its own detection rule instead of being global metadata.
+Automatic detection uses flat detection objects. A manual-only model may use
+`"detections": []` with non-empty model-level `marketing_names`: it appears in
+the catalogue and can be selected by name or model key, but never matches a
+Bluetooth advertisement.
+
+An unsupported entry may likewise list marketing names without detection
+rules; it remains non-printable and does not match Bluetooth advertisements.
+
+A detection may also carry `marketing_names` when an alias belongs specifically
+to that rule:
+
+```json
+{
+  "marketing_names": ["Product family"],
+  "detections": [
+    {
+      "exact_names": ["BT-01"],
+      "prefixes": ["BT01-"],
+      "substrings": ["Core"],
+      "excluded_prefixes": ["BT-01 Pro"],
+      "mac_prefixes": ["13:03"],
+      "mac_suffixes": ["59"],
+      "excluded_mac_suffixes": ["00"],
+      "marketing_names": ["Retail model"]
+    }
+  ]
+}
+```
+
+Put alternative triggers with the same MAC constraint and the same rule-specific marketing names in the arrays of one detection object. Add another detection object only when those constraints or associations differ.
 
 Detection supports:
 
 - `exact_names`: normalized advertised name must match exactly
 - `prefixes`: normalized advertised name must start with the prefix
+- `substrings`: normalized advertised name must contain the value
+- `suffixes`: normalized advertised name must end with the value; a literal
+  space requires model-level `whitespace_mode: "preserve"`
+- `mac_prefixes`: optional required address-prefix alternatives
 - `mac_suffixes`: optional address suffix filter
+- `excluded_mac_suffixes`: optional address suffixes which reject the rule
+- `excluded_prefixes`: optional advertised-name prefixes which reject the rule;
+  they use the model's whitespace and case policy and are not public names
+- `all_of`: require every populated name-trigger group in this detection
+
+By default, `exact_names`, `prefixes`, `substrings`, and `suffixes` are alternative trigger
+groups. With `all_of: true`, every populated group must match, while values
+inside each array remain alternatives. MAC constraints are additional in both
+modes: a configured prefix and suffix must both match, while any excluded
+suffix rejects the rule. Rules with MAC constraints require a real Bluetooth
+MAC address and do not match UUID-style platform identifiers.
+
+Each model may set `whitespace_mode` to control how its detections compare the
+advertised name. `remove` is the default and removes all whitespace, `trim`
+removes only leading and trailing whitespace, and `preserve` compares the raw
+name. Discovery keeps the raw name for matching; presentation may trim its own
+copy after a model has been selected.
 
 Matching is sorted by specificity. Longer and more constrained rules win over broader rules. Supported matches win over unsupported matches at equal specificity. If multiple supported models tie, automatic `detect_device(...)` returns `None` so the caller can ask the user to choose a model/source explicitly.
 
-Name normalization removes whitespace. Case-sensitive matching is preferred; fallback case-folded matching exists for platform scan quirks and should not be used as an excuse for sloppy data.
+Raw trigger spelling is preserved for the public catalog. Private matching copies apply the model's `whitespace_mode`. Case-sensitive matching is preferred; fallback case-folded matching exists for platform scan quirks and should not be used as an excuse for sloppy data.
+
+Public model names are the ordered union of model-level `marketing_names` and, for each detection in order, its `marketing_names`, `exact_names`, `prefixes`, and standalone `substrings`/`suffixes`. Substrings and suffixes used as `all_of` constraints are not published as model names. One trailing `-` or `_` is removed from pattern display names. Values are deduplicated case-insensitively while preserving the first spelling and order; whitespace remains significant for display, so aliases such as `PM241` and `PM 241` may both remain searchable. MAC constraints are not public model names.
 
 ## Profiles
 
@@ -68,7 +162,7 @@ Name normalization removes whitespace. Case-sensitive matching is preferred; fal
 - BLE MTU request
 - legacy protocol flags that are still profile-level behavior
 
-A profile alone does not include Bluetooth detection metadata, source app metadata, model-specific overrides, or transport target. Prefer model-based configs for normal use.
+A profile alone does not include Bluetooth detection metadata, source metadata, model-specific overrides, or transport target. Prefer model-based configs for normal use.
 
 ## Runtime Settings
 
@@ -90,13 +184,24 @@ A `PaperPreset` contains:
 - `label`: user-facing label
 - `paper_width_px`: full protocol paper/canvas width, including margins
 - `render_width_px`: width rendered by file/raster pipeline before protocol padding/centering
+- optional `render_height_px`: fixed content area height; taller pages are scaled to fit and text pagination uses this height
+- optional `raster_height_px`: exact final raster height; shorter output is padded with white rows at the trailing edge
 - optional `left_padding_px`: protocol-side left padding
+- optional `top_padding_px`: leading blank raster rows reserved before rendered content
+- optional `mirror_horizontal`: mirror the complete paper raster before protocol encoding
+- optional `rotation_degrees`: clockwise source rotation; one of `0`, `90`, `180`, or `270`
+- optional `dither_mode`: paper-specific raster dithering recipe
+- optional `render_height_scale`: vertical content scale applied before fixed-height fitting
 - optional `paper_mode`: low-level protocol recipe selector
 - optional `max_height_px`: sheet/page height cap when the protocol needs one
 
 High-level callers select paper through `PrintSettings(paper_preset_key=...)`. They should not select low-level `paper_mode` directly. `paper_mode` exists because some wire protocols change feed/end-page behavior depending on medium type.
 
 If `paper_width_px` is wider than `render_width_px` and `left_padding_px` is zero, the printing layer centers the rendered page on a white canvas. If `left_padding_px` is set, the protocol builder applies that padding and the raster remains at `render_width_px`.
+
+`render_height_px` and `raster_height_px` model different stages. The first constrains file/text rendering. The second describes the final raster sent to the protocol builder. When both are present, `render_height_px + top_padding_px` must not exceed `raster_height_px`. Remaining rows are padded at the trailing edge. A raw raster that does not fit together with its leading padding is rejected instead of being cropped.
+
+Paper mirroring and rotation are rendering/layout operations, not image-codec flags. The paper rotation is combined with the user's optional 90-degree rotation before rasterization. File previews and file printing receive the same transform. Callers that build jobs from an already prepared `RasterSet` receive paper mirroring from the printing layer, but the raster is otherwise assumed to have its intended orientation already.
 
 ## Printer Configs
 
@@ -110,11 +215,11 @@ Editable printer configs are serialized `PrinterDevice` descriptions. They can s
 - runtime overrides
 - optional transport target
 
-If `model_key` is present, deleting an override falls back to the current catalog model. Raw profile-based configs are possible for low-level diagnostics but do not carry model detection or source-app metadata.
+If `model_key` is present, deleting an override falls back to the current catalog model. Raw profile-based configs are possible for low-level diagnostics but do not carry model detection or source metadata.
 
 ## README Rendering
 
-README model lists are generated from catalog data. Supported and unsupported lists should not duplicate separate presentation-only source files. README-only grouping should be derived from model entries, `marketing_name`, `profile_key`, or `profile_key_prediction` depending on whether the model is implemented.
+README model lists are generated from the same public-name union used by manual catalog lookup. Supported and unsupported lists should not duplicate separate presentation-only source files. Grouping should be derived from model entries, `profile_key`, or `profile_key_prediction` depending on whether the model is implemented.
 
 ## Audit Rules
 
@@ -122,7 +227,7 @@ Catalog changes should be checked by tests or `tools/catalog_audit.py` when they
 
 - duplicate model keys
 - detection conflicts
-- missing origin app names
+- missing source IDs or names
 - unsupported/support overlap
 - profile references
 - paper preset references
