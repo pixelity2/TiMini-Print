@@ -58,7 +58,8 @@ class Ditherer:
 
     def _atkinson(self, gray: "Image.Image") -> "Image.Image":
         width, height = gray.size
-        values = [float(value) for value in gray.get_flattened_data()]
+        enhanced = gray.point(lambda p: 255 if p >= 240 else (int(((p / 215.0) ** 1.6) * 215.0) if p < 215 else p))
+        values = [float(value) for value in enhanced.get_flattened_data()]
         for y in range(height):
             for x in range(width):
                 idx = (y * width) + x

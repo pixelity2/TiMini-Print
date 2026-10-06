@@ -8,16 +8,29 @@ import asyncio
 from dataclasses import dataclass
 import os
 import queue
+import sys
+import tempfile
 import threading
 import tkinter as tk
 import webbrowser
-from tkinter import filedialog, ttk
+from tkinter import filedialog, messagebox, ttk
+
+try:
+    import winreg
+except ImportError:
+    winreg = None
+
+import pystray
+from PIL import Image, ImageGrab
 
 from .diagnostics import emit_startup_warnings
+from ..app_settings import AppSettings
 from .. import reporting
 from ..devices import PrinterCatalog, PrinterDevice, ResolvedBluetoothTarget
 from ..licensing import license_text
+from ..printing import PrintServer, install_system_printer_helper
 from ..printing.connected import ConnectedPrinter, connect_printer
+from ..printing.history import PrintHistory
 from ..printing.paper import default_paper_preset_for_device, paper_presets_for_device
 from ..printing.settings import PrintSettings
 from ..rendering.converters.text import TextConverter
@@ -27,7 +40,6 @@ from ..transport.bluetooth.types import DeviceTransport
 from ..update_check import UpdateCheckResult, check_for_updates, should_check_for_updates
 
 PAPER_MOTION_INTERVAL_MS = 1000
-ANDROID_APP_URL = "https://play.google.com/store/apps/details?id=pl.wtrymiga.timiniprint"
 
 
 @dataclass(frozen=True)
@@ -106,11 +118,16 @@ class BleLoop:
 
 
 class TiMiniPrintGUI(tk.Tk):
-    def __init__(self) -> None:
+    def __init__(self, boot: bool = False) -> None:
         super().__init__()
         emit_startup_warnings()
-        self.title("TiMini Print")
+        self.title("rudietaPRINT")
         self.resizable(True, True)
+
+        self.app_settings = AppSettings.default()
+        self._config = self.app_settings.load()
+        self.history = PrintHistory()
+        self._history_window: tk.Toplevel | None = None
 
         self.catalog = PrinterCatalog.load()
         self.ble_loop = BleLoop()
@@ -135,15 +152,25 @@ class TiMiniPrintGUI(tk.Tk):
         self.manual_model_var = tk.StringVar()
         self.profile_var = tk.StringVar(value="")
         self.file_var = tk.StringVar()
+        self.file_paths: list[str] = []
         self.text_mode_var = tk.BooleanVar(value=False)
         self.rotate_90_var = tk.BooleanVar(value=False)
-        self.darkness_var = tk.IntVar(value=3)
+        self.optimize_size_var = tk.BooleanVar(
+            value=AppSettings.read_bool(self._config, "Printing", "optimize_size", fallback=True)
+        )
+        self.darkness_var = tk.IntVar(
+            value=AppSettings.read_int(self._config, "Printing", "darkness", fallback=5)
+        )
         self.paper_var = tk.StringVar(value="")
         self.text_font_var = tk.StringVar()
         self.text_columns_var = tk.IntVar(value=35)
         self.text_wrap_var = tk.BooleanVar(value=True)
         self.trim_margins_var = tk.BooleanVar(value=True)
         self.trim_top_bottom_margins_var = tk.BooleanVar(value=True)
+        self.start_on_boot_var = tk.BooleanVar(value=AppSettings.read_bool(self._config, "Startup", "start_on_boot"))
+        self.auto_start_server_var = tk.BooleanVar(value=AppSettings.read_bool(self._config, "Startup", "auto_start_server"))
+        self.server_var = tk.BooleanVar(value=False)
+        self.print_server: PrintServer | None = None
         self.pdf_pages_var = tk.StringVar()
         self.pdf_gap_var = tk.IntVar(value=5)
         self.status_var = tk.StringVar(
@@ -163,9 +190,23 @@ class TiMiniPrintGUI(tk.Tk):
         self._update_release_url: str | None = None
         self._licenses_window: tk.Toplevel | None = None
         self.file_var.trace_add("write", self._on_file_path_change)
+        self.darkness_var.trace_add("write", self._on_darkness_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        self.bind_all("<Control-v>", self._on_paste)
+        self.bind_all("<Control-V>", self._on_paste)
+        self.bind_all("<Control-Key-v>", self._on_paste)
+        self.bind_all("<Control-Key-V>", self._on_paste)
+        self.bind_all("<<Paste>>", self._on_paste)
+
         self._build_ui()
+
+        try:
+            import windnd
+            windnd.hook_dropfiles(self, func=self._on_drop_files)
+        except Exception:
+            pass
+
         self.update_idletasks()
         self.minsize(int(self.winfo_reqwidth()*.9), self.winfo_reqheight())
 
@@ -173,7 +214,6 @@ class TiMiniPrintGUI(tk.Tk):
         self._set_connected_state(False)
         self.after(100, self._process_queue)
         self.after(200, self.scan)
-        self.after(500, self._check_for_updates)
         
     def _build_ui(self) -> None:
         padding = {"padx": 10, "pady": 6}
@@ -209,15 +249,30 @@ class TiMiniPrintGUI(tk.Tk):
         self.manual_model_label.grid_remove()
         self.manual_model_combo.grid_remove()
 
-        self.file_frame = ttk.LabelFrame(self, text="File")
+        self.file_frame = ttk.LabelFrame(self, text="Files (Multi-Print)")
         self.file_frame.pack(fill="x", padx=10, pady=10)
         self.file_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(self.file_frame, text="Path:").grid(row=0, column=0, sticky="w", **padding)
+        ttk.Label(self.file_frame, text="Files:").grid(row=0, column=0, sticky="w", **padding)
         self.file_entry = ttk.Entry(self.file_frame, textvariable=self.file_var, width=48)
         self.file_entry.grid(row=0, column=1, sticky="ew", **padding)
-        self.browse_button = ttk.Button(self.file_frame, text="Browse", command=self.browse)
-        self.browse_button.grid(row=0, column=2, **padding)
+
+        file_btn_frame = ttk.Frame(self.file_frame)
+        file_btn_frame.grid(row=0, column=2, **padding)
+        self.browse_button = ttk.Button(file_btn_frame, text="Browse", command=self.browse)
+        self.browse_button.pack(side="left", padx=(0, 4))
+        self.clear_button = ttk.Button(file_btn_frame, text="Clear", command=self.clear_files)
+        self.clear_button.pack(side="left", padx=(0, 4))
+        self.history_button = ttk.Button(file_btn_frame, text="📜 History", command=self.open_history_window)
+        self.history_button.pack(side="left")
+
+        self.dnd_hint_label = ttk.Label(
+            self.file_frame,
+            text="💡 Tip: Drag & Drop files here or Paste (Ctrl+V) images/documents",
+            font=("TkDefaultFont", 8),
+            foreground="gray",
+        )
+        self.dnd_hint_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
 
         options_frame = ttk.LabelFrame(self, text="Options")
         options_frame.pack(fill="x", padx=10, pady=10)
@@ -235,6 +290,13 @@ class TiMiniPrintGUI(tk.Tk):
             variable=self.rotate_90_var,
         )
         self.rotate_90_check.pack(side="left", padx=(0, 12))
+        self.optimize_size_check = ttk.Checkbutton(
+            checks_frame,
+            text="Auto-rotate photos for size",
+            variable=self.optimize_size_var,
+            command=self._on_optimize_size_changed,
+        )
+        self.optimize_size_check.pack(side="left", padx=(0, 12))
         self.trim_margins_check = ttk.Checkbutton(
             checks_frame,
             text="Trim side margins",
@@ -260,8 +322,25 @@ class TiMiniPrintGUI(tk.Tk):
         self.darkness_scale.grid(row=1, column=1, sticky="ew", **padding)
         self.darkness_value_label = ttk.Label(options_frame, textvariable=self.darkness_var, width=2)
         self.darkness_value_label.grid(row=1, column=2, sticky="w", **padding)
+        startup_frame = ttk.Frame(options_frame)
+        startup_frame.grid(row=2, column=0, columnspan=3, sticky="w", **padding)
+        self.start_on_boot_check = ttk.Checkbutton(
+            startup_frame,
+            text="Start with Windows",
+            variable=self.start_on_boot_var,
+            command=self._on_start_on_boot_changed,
+        )
+        self.start_on_boot_check.pack(side="left", padx=(0, 12))
+        self.auto_start_server_check = ttk.Checkbutton(
+            startup_frame,
+            text="Auto-start Print Server",
+            variable=self.auto_start_server_var,
+            command=self._on_auto_start_server_changed,
+        )
+        self.auto_start_server_check.pack(side="left", padx=(0, 12))
+
         self.paper_label = ttk.Label(options_frame, text="Paper:")
-        self.paper_label.grid(row=2, column=0, sticky="w", **padding)
+        self.paper_label.grid(row=3, column=0, sticky="w", **padding)
         self.paper_combo = ttk.Combobox(
             options_frame,
             textvariable=self.paper_var,
@@ -270,6 +349,23 @@ class TiMiniPrintGUI(tk.Tk):
         )
         self.paper_combo.grid(row=2, column=1, sticky="w", **padding)
         self.paper_combo.bind("<<ComboboxSelected>>", self._on_paper_selection_changed)
+
+        server_frame = ttk.Frame(options_frame)
+        server_frame.grid(row=4, column=0, columnspan=3, sticky="ew", **padding)
+        self.server_check = ttk.Checkbutton(
+            server_frame,
+            text="Virtual Print Server (Port 9100)",
+            variable=self.server_var,
+            command=self._on_server_toggle_changed,
+        )
+        self.server_check.pack(side="left", padx=(0, 12))
+        self.install_printer_button = ttk.Button(
+            server_frame,
+            text="Install System Printer (Ctrl+P)",
+            command=self._install_system_printer_clicked,
+        )
+        self.install_printer_button.pack(side="left")
+
         options_frame.columnconfigure(1, weight=1)
 
         self.text_frame = ttk.LabelFrame(self, text="Txt Options")
@@ -323,14 +419,11 @@ class TiMiniPrintGUI(tk.Tk):
         self.action_frame = ttk.Frame(self)
         self.action_frame.pack(fill="x", padx=10, pady=10)
         self.print_button = ttk.Button(self.action_frame, text="Print", command=self.print_file)
-        self.update_button = ttk.Button(self.action_frame, text="Update", command=self.open_update_release)
         self.retract_button = ttk.Button(self.action_frame, text="Retract")
         self.feed_button = ttk.Button(self.action_frame, text="Feed")
         self.feed_button.pack(side="left")
         self.retract_button.pack(side="left", padx=(6, 0))
         self.print_button.pack(side="right")
-        self.update_button.pack(side="right", padx=(0, 6))
-        self.update_button.pack_forget()
         self.feed_button.bind("<ButtonPress-1>", lambda event: self._start_paper_motion("feed"))
         self.feed_button.bind("<ButtonRelease-1>", self._stop_paper_motion)
         self.feed_button.bind("<Leave>", self._stop_paper_motion)
@@ -355,11 +448,11 @@ class TiMiniPrintGUI(tk.Tk):
         self.licenses_link.bind("<space>", self.show_licenses)
         self.licenses_link.pack(side="right")
         ttk.Label(status_frame, text="|").pack(side="right", padx=6)
-        self.android_link = ttk.Label(status_frame, text="Android app", cursor="hand2", takefocus=True)
-        self.android_link.bind("<Button-1>", self.open_android_app)
-        self.android_link.bind("<Return>", self.open_android_app)
-        self.android_link.bind("<space>", self.open_android_app)
-        self.android_link.pack(side="right")
+        self.history_link = ttk.Label(status_frame, text="History", cursor="hand2", takefocus=True)
+        self.history_link.bind("<Button-1>", self.open_history_window)
+        self.history_link.bind("<Return>", self.open_history_window)
+        self.history_link.bind("<space>", self.open_history_window)
+        self.history_link.pack(side="right")
         ttk.Label(status_frame, textvariable=self.status_var).pack(side="left", padx=6, fill="x", expand=True)
 
         self._update_option_sections(self.file_var.get())
@@ -373,7 +466,7 @@ class TiMiniPrintGUI(tk.Tk):
 
         window = tk.Toplevel(self)
         self._licenses_window = window
-        window.title("TiMini-Print licenses")
+        window.title("rudietaPRINT licenses")
         window.geometry("1000x650")
         window.minsize(700, 400)
 
@@ -397,7 +490,166 @@ class TiMiniPrintGUI(tk.Tk):
         window.protocol("WM_DELETE_WINDOW", close)
 
     def open_android_app(self, _event=None) -> None:
-        webbrowser.open(ANDROID_APP_URL)
+        pass
+
+    def open_history_window(self, _event=None) -> None:
+        if hasattr(self, "_history_window") and self._history_window is not None and self._history_window.winfo_exists():
+            self._history_window.lift()
+            self._history_window.focus_set()
+            return
+
+        window = tk.Toplevel(self)
+        self._history_window = window
+        window.title("rudietaPRINT - Printing History")
+        window.geometry("780x500")
+        window.minsize(600, 350)
+
+        top_frame = ttk.Frame(window, padding=10)
+        top_frame.pack(fill="x")
+
+        ttk.Label(top_frame, text="Auto-remove history after:", font=("TkDefaultFont", 9, "bold")).pack(side="left")
+
+        retention_map = {
+            "Never": 0,
+            "1 Hour": 1,
+            "24 Hours": 24,
+            "7 Days": 168,
+            "30 Days": 720,
+        }
+        rev_retention_map = {v: k for k, v in retention_map.items()}
+
+        current_hours = AppSettings.read_int(self._config, "History", "retention_hours", fallback=168)
+        current_label = rev_retention_map.get(current_hours, "7 Days")
+
+        retention_var = tk.StringVar(value=current_label)
+        retention_combo = ttk.Combobox(
+            top_frame,
+            textvariable=retention_var,
+            values=list(retention_map.keys()),
+            state="readonly",
+            width=12,
+        )
+        retention_combo.pack(side="left", padx=8)
+
+        def on_retention_change(_evt=None):
+            val = retention_map.get(retention_var.get(), 168)
+            AppSettings.write_int(self._config, "History", "retention_hours", val)
+            self.app_settings.save(self._config)
+            self.history.prune_expired(val)
+            refresh_tree()
+
+        retention_combo.bind("<<ComboboxSelected>>", on_retention_change)
+
+        clear_btn = ttk.Button(top_frame, text="Clear All History")
+        clear_btn.pack(side="right")
+
+        tree_frame = ttk.Frame(window, padding=(10, 0, 10, 10))
+        tree_frame.pack(fill="both", expand=True)
+
+        cols = ("date", "title", "printer", "status", "type")
+        tree = ttk.Treeview(tree_frame, columns=cols, show="headings", selectmode="browse")
+        tree.heading("date", text="Date & Time")
+        tree.heading("title", text="Document / File")
+        tree.heading("printer", text="Printer")
+        tree.heading("status", text="Status")
+        tree.heading("type", text="Type")
+
+        tree.column("date", width=140, anchor="w")
+        tree.column("title", width=260, anchor="w")
+        tree.column("printer", width=160, anchor="w")
+        tree.column("status", width=80, anchor="center")
+        tree.column("type", width=90, anchor="center")
+
+        tree_scroll = ttk.Scrollbar(tree_frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=tree_scroll.set)
+        tree.pack(side="left", fill="both", expand=True)
+        tree_scroll.pack(side="right", fill="y")
+
+        def refresh_tree():
+            for item in tree.get_children():
+                tree.delete(item)
+            entries = self.history.get_entries()
+            for e in entries:
+                doc_type = f"KOPJE #{e.copy_number}" if e.is_copy else "Original"
+                tree.insert("", "end", iid=e.id, values=(e.date_str, e.title, e.printer_name, e.status, doc_type))
+
+        refresh_tree()
+
+        def do_clear():
+            if messagebox.askyesno("Clear History", "Are you sure you want to clear all print history?", parent=window):
+                self.history.clear_all()
+                refresh_tree()
+
+        clear_btn.configure(command=do_clear)
+
+        bottom_frame = ttk.Frame(window, padding=10)
+        bottom_frame.pack(fill="x")
+
+        status_lbl = ttk.Label(
+            bottom_frame,
+            text="Select an item to reprint with '*** KOPJE ***' watermark",
+            font=("TkDefaultFont", 8),
+            foreground="gray",
+        )
+        status_lbl.pack(side="left")
+
+        def do_print_kopje():
+            sel = tree.selection()
+            if not sel:
+                messagebox.showwarning("Select Item", "Please select a print job from the list to reprint.", parent=window)
+                return
+            entry_id = sel[0]
+            entries = {e.id: e for e in self.history.get_entries()}
+            entry = entries.get(entry_id)
+            if not entry:
+                return
+
+            connected = self.connected_printer
+            if connected is None:
+                messagebox.showerror("Not Connected", "Please connect to a printer before printing a KOPJE.", parent=window)
+                return
+
+            kopje_file = self.history.create_copy_file(entry)
+            if not kopje_file or not os.path.exists(kopje_file):
+                messagebox.showerror("Error", "The cached file for this job is not available.", parent=window)
+                return
+
+            settings = self._build_settings()
+            copy_num = entry.copy_number + 1
+
+            async def run():
+                self._queue_status(f"Printing KOPJE #{copy_num}: {entry.title}...")
+                await connected.print_file(str(kopje_file), settings=settings)
+
+            def done(fut):
+                try:
+                    fut.result()
+                    self._queue_status(f"Printed KOPJE #{copy_num} successfully")
+                    self.history.record_job(
+                        title=f"{entry.title} (KOPJE #{copy_num})",
+                        printer_name=getattr(self.connected_device, "display_name", "Printer"),
+                        file_path=str(kopje_file),
+                        is_copy=True,
+                        copy_number=copy_num,
+                        retention_hours=retention_map.get(retention_var.get(), 168),
+                    )
+                    self.after(0, refresh_tree)
+                except Exception as exc:
+                    self._queue_error(reporting.ERROR_PRINT_FAILED, detail=str(exc), exc=exc)
+
+            self.ble_loop.submit(run(), callback=done)
+
+        kopje_btn = ttk.Button(bottom_frame, text="🖨️ Print KOPJE", command=do_print_kopje)
+        kopje_btn.pack(side="right", padx=(6, 0))
+
+        close_btn = ttk.Button(bottom_frame, text="Close", command=window.destroy)
+        close_btn.pack(side="right")
+
+        def close_history() -> None:
+            window.destroy()
+            self._history_window = None
+
+        window.protocol("WM_DELETE_WINDOW", close_history)
 
     def _process_queue(self) -> None:
         if self._closing:
@@ -610,16 +862,194 @@ class TiMiniPrintGUI(tk.Tk):
             return
         self.ble_loop.submit(connected.disconnect(), callback=done)
 
+    def _install_system_printer_clicked(self) -> None:
+        ok, msg = install_system_printer_helper()
+        if ok:
+            messagebox.showinfo("System Printer Installed", msg)
+        else:
+            messagebox.showerror("Installation Failed", msg)
+
+    def _on_darkness_changed(self, *_args) -> None:
+        try:
+            val = self.darkness_var.get()
+            AppSettings.write_int(self._config, "Printing", "darkness", val)
+            self.app_settings.save(self._config)
+        except Exception:
+            pass
+
+    def _on_server_toggle_changed(self) -> None:
+        if self.server_var.get():
+            if self.print_server is None:
+                self.print_server = PrintServer(
+                    printer_provider=lambda: self._get_async_connected_printer(),
+                    host="127.0.0.1",
+                    port=9100,
+                    settings=self._build_settings,
+                    reporter=self.reporter,
+                )
+                self.ble_loop.submit(self.print_server.start())
+                self.reporter.debug("GUI", detail="Started Virtual Print Server on port 9100")
+        else:
+            if self.print_server is not None:
+                server = self.print_server
+                self.print_server = None
+                self.ble_loop.submit(server.stop())
+                self.reporter.debug("GUI", detail="Stopped Virtual Print Server")
+
+    def _on_start_on_boot_changed(self) -> None:
+        enabled = self.start_on_boot_var.get()
+        AppSettings.write_bool(self._config, "Startup", "start_on_boot", enabled)
+        self.app_settings.save(self._config)
+        self._apply_winreg_startup(enabled)
+
+    def _on_auto_start_server_changed(self) -> None:
+        enabled = self.auto_start_server_var.get()
+        AppSettings.write_bool(self._config, "Startup", "auto_start_server", enabled)
+        self.app_settings.save(self._config)
+
+    def _apply_winreg_startup(self, enabled: bool) -> None:
+        if winreg is None:
+            return
+        key_path = r"Software\Microsoft\Windows\CurrentVersion\Run"
+        app_name = "rudietaPRINT"
+        try:
+            key = winreg.OpenKey(winreg.HKEY_CURRENT_USER, key_path, 0, winreg.KEY_SET_VALUE | winreg.KEY_READ)
+            if enabled:
+                executable = sys.executable
+                script = os.path.abspath(sys.argv[0])
+                command = f'"{executable}" "{script}" --boot'
+                winreg.SetValueEx(key, app_name, 0, winreg.REG_SZ, command)
+            else:
+                try:
+                    winreg.DeleteValue(key, app_name)
+                except FileNotFoundError:
+                    pass
+            winreg.CloseKey(key)
+        except Exception as exc:
+            self._queue_error("Failed to update Windows startup registry", detail=str(exc))
+
+    async def _get_async_connected_printer(self) -> ConnectedPrinter:
+        if self.connected_printer is None:
+            raise RuntimeError("Printer is not connected in rudietaPRINT GUI")
+        return self.connected_printer
+
+    @staticmethod
+    def _is_supported_file(path: str) -> bool:
+        return os.path.splitext(path)[1].lower() in {
+            ".png", ".jpg", ".jpeg", ".gif", ".bmp", ".webp", ".pdf", ".txt"
+        }
+
+    def _set_files(self, paths: list[str]) -> None:
+        self.file_paths = [p for p in paths if os.path.isfile(p) and self._is_supported_file(p)]
+        self._refresh_file_display()
+
+    def _add_files(self, paths: list[str]) -> None:
+        for p in paths:
+            if os.path.isfile(p) and self._is_supported_file(p) and p not in self.file_paths:
+                self.file_paths.append(p)
+        self._refresh_file_display()
+
+    def _refresh_file_display(self) -> None:
+        if not self.file_paths:
+            self.file_var.set("")
+            self._on_file_path_change()
+        elif len(self.file_paths) == 1:
+            self.file_var.set(self.file_paths[0])
+            self._on_file_path_change()
+        else:
+            names = ", ".join(os.path.basename(p) for p in self.file_paths)
+            self.file_var.set(f"[{len(self.file_paths)} files] {names}")
+            self._on_file_path_change()
+
+    def clear_files(self) -> None:
+        self.file_paths.clear()
+        self.file_var.set("")
+        self._on_file_path_change()
+
     def browse(self) -> None:
-        path = filedialog.askopenfilename(
-            title="Select file",
+        paths = filedialog.askopenfilenames(
+            title="Select file(s) to print",
             filetypes=[
-                ("Supported", "*.png *.jpg *.jpeg *.gif *.bmp *.pdf *.txt"),
+                ("Supported files", "*.png *.jpg *.jpeg *.gif *.bmp *.webp *.pdf *.txt"),
                 ("All files", "*.*"),
             ],
         )
-        if path:
-            self.file_var.set(path)
+        if paths:
+            self._set_files(list(paths))
+
+    def _on_drop_files(self, files: list[Any]) -> None:
+        valid_paths: list[str] = []
+        for item in files:
+            if isinstance(item, bytes):
+                try:
+                    decoded = item.decode(sys.getfilesystemencoding())
+                except Exception:
+                    decoded = os.fsdecode(item)
+            else:
+                decoded = str(item)
+            decoded = decoded.strip().strip('"').strip("'")
+            if os.path.isfile(decoded) and self._is_supported_file(decoded):
+                valid_paths.append(decoded)
+        if valid_paths:
+            self._add_files(valid_paths)
+            self._queue_status(f"Added {len(valid_paths)} file(s) via Drag & Drop")
+
+    def _on_paste(self, event=None) -> str | None:
+        try:
+            focused = self.focus_get()
+            if isinstance(focused, (tk.Entry, ttk.Entry, tk.Text)) and focused != getattr(self, "file_entry", None):
+                return None
+        except Exception:
+            pass
+
+        # 1. Check clipboard for image or copied files via ImageGrab
+        try:
+            img = ImageGrab.grabclipboard()
+            if img is not None:
+                if isinstance(img, Image.Image):
+                    if img.mode not in ("RGB", "RGBA", "L", "1"):
+                        img = img.convert("RGBA")
+                    temp_file = tempfile.NamedTemporaryFile(suffix=".png", delete=False)
+                    temp_name = temp_file.name
+                    temp_file.close()
+                    img.save(temp_name, format="PNG")
+                    self._add_files([temp_name])
+                    self._queue_status("Pasted image from clipboard")
+                    return "break"
+                elif isinstance(img, (list, tuple)):
+                    valid = [str(p) for p in img if os.path.isfile(str(p)) and self._is_supported_file(str(p))]
+                    if valid:
+                        self._add_files(valid)
+                        self._queue_status(f"Pasted {len(valid)} file(s) from clipboard")
+                        return "break"
+        except Exception:
+            pass
+
+        # 2. Check clipboard for text or file path
+        try:
+            text = self.clipboard_get()
+        except Exception:
+            text = ""
+        if text and text.strip():
+            lines = [line.strip().strip('"').strip("'") for line in text.splitlines() if line.strip()]
+            existing_files = [line for line in lines if os.path.isfile(line) and self._is_supported_file(line)]
+            if existing_files:
+                self._add_files(existing_files)
+                self._queue_status(f"Pasted {len(existing_files)} file(s) from clipboard")
+                return "break"
+            temp_file = tempfile.NamedTemporaryFile(suffix=".txt", delete=False, mode="w", encoding="utf-8")
+            temp_file.write(text)
+            temp_file.close()
+            self._add_files([temp_file.name])
+            self._queue_status("Pasted text from clipboard as document")
+            return "break"
+
+        return None
+
+    def _on_optimize_size_changed(self) -> None:
+        val = self.optimize_size_var.get()
+        AppSettings.write_bool(self._config, "Printing", "optimize_size", val)
+        self.app_settings.save(self._config)
 
     def browse_text_font(self) -> None:
         path = filedialog.askopenfilename(
@@ -636,7 +1066,10 @@ class TiMiniPrintGUI(tk.Tk):
         self.text_font_var.set("")
 
     def _on_file_path_change(self, *_args) -> None:
-        path = self.file_var.get()
+        if self.file_paths:
+            path = self.file_paths[0]
+        else:
+            path = self.file_var.get()
         self._set_text_mode_for_path(path)
         self._update_option_sections(path)
 
@@ -826,24 +1259,25 @@ class TiMiniPrintGUI(tk.Tk):
             self.paper_combo.grid_remove()
         self._refresh_min_height()
 
-    def print_file(self) -> None:
-        path = self.file_var.get().strip()
-        if not path:
-            self._queue_error(reporting.ERROR_NO_FILE)
-            return
-        connected = self.connected_printer
-        if connected is None:
-            self._queue_error(reporting.ERROR_PROFILE_NOT_DETECTED)
-            return
-        ext = os.path.splitext(path)[1].lower()
+    def _build_settings(self) -> PrintSettings:
+        path = ""
+        if self.file_paths:
+            path = self.file_paths[0]
+        elif hasattr(self, "file_var"):
+            path = self.file_var.get().strip()
+        ext = os.path.splitext(path)[1].lower() if path else ""
         pdf_pages = None
         page_gap_mm = 0
         if ext == ".pdf":
             pdf_pages = self.pdf_pages_var.get().strip() or None
-            page_gap_mm = int(self.pdf_gap_var.get())
-        settings = PrintSettings(
+            try:
+                page_gap_mm = int(self.pdf_gap_var.get())
+            except (ValueError, TypeError):
+                page_gap_mm = 0
+        return PrintSettings(
             text_mode=self.text_mode_var.get(),
             rotate_90_clockwise=self.rotate_90_var.get(),
+            optimize_image_size=self.optimize_size_var.get(),
             blackening=self.darkness_var.get(),
             paper_preset_key=self._selected_paper_key(),
             text_font=self.text_font_var.get().strip() or None,
@@ -855,16 +1289,56 @@ class TiMiniPrintGUI(tk.Tk):
             page_gap_mm=page_gap_mm,
             debug_row_markers_interval=None,
         )
+
+    def print_file(self) -> None:
+        manual_path = self.file_var.get().strip()
+        if self.file_paths:
+            files_to_print = list(self.file_paths)
+        elif manual_path and os.path.isfile(manual_path) and self._is_supported_file(manual_path):
+            files_to_print = [manual_path]
+        else:
+            self._queue_error(reporting.ERROR_NO_FILE)
+            return
+
+        connected = self.connected_printer
+        if connected is None:
+            messagebox.showerror("Not Connected", "Please connect to a printer first before printing.")
+            return
+
+        settings = self._build_settings()
+        total = len(files_to_print)
+
         def done(fut):
             try:
                 fut.result()
-                self._queue_status(reporting.STATUS_PRINT_SENT)
+                if total > 1:
+                    self._queue_status(f"Printed {total} files successfully")
+                else:
+                    self._queue_status(reporting.STATUS_PRINT_SENT)
+
+                retention = AppSettings.read_int(self._config, "History", "retention_hours", fallback=168)
+                p_name = getattr(self.connected_device, "display_name", "Printer")
+                for path in files_to_print:
+                    try:
+                        self.history.record_job(
+                            title=os.path.basename(path),
+                            printer_name=p_name,
+                            file_path=path,
+                            retention_hours=retention,
+                        )
+                    except Exception:
+                        pass
             except Exception as exc:
                 self._queue_error(reporting.ERROR_PRINT_FAILED, detail=str(exc), exc=exc)
 
         async def run() -> None:
-            self._queue_status(reporting.STATUS_PRINTING)
-            await connected.print_file(path, settings=settings)
+            for idx, path in enumerate(files_to_print, start=1):
+                name = os.path.basename(path)
+                if total > 1:
+                    self._queue_status(f"Printing {idx}/{total}: {name}...")
+                else:
+                    self._queue_status(reporting.STATUS_PRINTING)
+                await connected.print_file(path, settings=settings)
 
         self._queue_status(reporting.STATUS_PRINTING)
         self.ble_loop.submit(run(), callback=done)
@@ -1064,7 +1538,36 @@ class TiMiniPrintGUI(tk.Tk):
         state = "readonly" if enabled else "disabled"
         self.device_combo.configure(state=state)
 
-    def _on_close(self) -> None:
+    def _hide_window(self) -> None:
+        self.withdraw()
+        self._show_tray_icon()
+
+    def _show_tray_icon(self) -> None:
+        if hasattr(self, "tray_icon") and self.tray_icon:
+            return
+            
+        def create_image():
+            img = Image.new('RGB', (64, 64), color=(73, 109, 137))
+            return img
+
+        def quit_action(icon, item):
+            icon.stop()
+            self.tray_icon = None
+            self.after(0, self._quit_app)
+
+        def show_action(icon, item):
+            icon.stop()
+            self.tray_icon = None
+            self.after(0, self.deiconify)
+
+        menu = pystray.Menu(
+            pystray.MenuItem("Show", show_action, default=True),
+            pystray.MenuItem("Quit", quit_action)
+        )
+        self.tray_icon = pystray.Icon("rudietaPRINT", create_image(), "rudietaPRINT", menu)
+        threading.Thread(target=self.tray_icon.run, daemon=True).start()
+
+    def _quit_app(self) -> None:
         if self._closing:
             return
         self._closing = True
@@ -1079,8 +1582,21 @@ class TiMiniPrintGUI(tk.Tk):
             self.ble_loop.shutdown()
             self.destroy()
 
+    def _on_close(self) -> None:
+        self._hide_window()
 
-def main() -> int:
-    app = TiMiniPrintGUI()
+
+def main(args: list[str] | None = None) -> int:
+    args = args or []
+    boot_mode = "--boot" in args
+    app = TiMiniPrintGUI(boot=boot_mode)
+    
+    if boot_mode:
+        app.after(0, app._hide_window)
+        
+    if app.auto_start_server_var.get() and not app.server_var.get():
+        app.server_var.set(True)
+        app.after(0, app._on_server_toggle_changed)
+
     app.mainloop()
     return 0

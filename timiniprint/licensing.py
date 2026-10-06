@@ -92,7 +92,7 @@ def build_license_text(
             )
 
     sections = [
-        "TiMini-Print license information",
+        "rudietaPRINT license information",
         "Generated for the dependency set installed on this platform.",
         _section("Installed component manifest", "\n".join(manifest)),
     ]

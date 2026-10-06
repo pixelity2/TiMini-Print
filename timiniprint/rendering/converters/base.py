@@ -105,6 +105,10 @@ class RasterConverter(PageConverter):
     def _rotate_image(self, img: Image.Image) -> Image.Image:
         if not self._rotate_90_clockwise:
             return img
+        return self._rotate_image_90(img)
+
+    @staticmethod
+    def _rotate_image_90(img: Image.Image) -> Image.Image:
         return img.transpose(Image.Transpose.ROTATE_270)
 
     def _maybe_trim_margins(self, img: Image.Image) -> Image.Image:

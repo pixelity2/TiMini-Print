@@ -4,7 +4,7 @@ import configparser
 from dataclasses import dataclass
 from pathlib import Path
 
-APP_NAME = "TiMini-Print"
+APP_NAME = "rudietaPRINT"
 SETTINGS_FILENAME = "settings.ini"
 
 
@@ -26,8 +26,42 @@ class AppSettings:
         with self.path.open("w", encoding="utf-8") as handle:
             parser.write(handle)
 
+    @staticmethod
+    def read_bool(parser: configparser.ConfigParser, section: str, option: str, fallback: bool = False) -> bool:
+        if not parser.has_section(section) or not parser.has_option(section, option):
+            return fallback
+        return parser.getboolean(section, option, fallback=fallback)
+
+    @staticmethod
+    def write_bool(parser: configparser.ConfigParser, section: str, option: str, value: bool) -> None:
+        if not parser.has_section(section):
+            parser.add_section(section)
+        parser.set(section, option, "1" if value else "0")
+
+    @staticmethod
+    def read_int(parser: configparser.ConfigParser, section: str, option: str, fallback: int = 0) -> int:
+        if not parser.has_section(section) or not parser.has_option(section, option):
+            return fallback
+        try:
+            return parser.getint(section, option, fallback=fallback)
+        except Exception:
+            return fallback
+
+    @staticmethod
+    def write_int(parser: configparser.ConfigParser, section: str, option: str, value: int) -> None:
+        if not parser.has_section(section):
+            parser.add_section(section)
+        parser.set(section, option, str(value))
+
+
 
 def default_app_settings_path() -> Path:
     from platformdirs import user_config_path
 
-    return user_config_path(APP_NAME, appauthor=False) / SETTINGS_FILENAME
+    target = user_config_path(APP_NAME, appauthor=False) / SETTINGS_FILENAME
+    if not target.exists():
+        for legacy_name in ("rudietaPrint", "TiMini-Print"):
+            legacy_target = user_config_path(legacy_name, appauthor=False) / SETTINGS_FILENAME
+            if legacy_target.exists():
+                return legacy_target
+    return target

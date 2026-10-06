@@ -1,10 +1,10 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 import os
 import tempfile
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Callable
 
 from .. import reporting
 from ..protocol import PrinterProtocol, ProtocolJob
@@ -127,6 +127,21 @@ class ConnectedPrinter:
             reporter=self._reporter,
         ).build_from_file(path)
         await self.send_job(job, timeout=timeout)
+
+    async def print_files(
+        self,
+        paths: Sequence[str],
+        *,
+        settings: PrintSettings | None = None,
+        timeout: float = 1.0,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+    ) -> None:
+        """Print multiple files in sequence."""
+        total = len(paths)
+        for idx, path in enumerate(paths, start=1):
+            if progress_callback:
+                progress_callback(idx, total, path)
+            await self.print_file(path, settings=settings, timeout=timeout)
 
     async def print_text(
         self,

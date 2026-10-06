@@ -250,6 +250,7 @@ class DocumentRenderer:
                 trim_side_margins=settings.trim_side_margins,
                 trim_top_bottom_margins=settings.trim_top_bottom_margins,
                 rotate_90_clockwise=settings.rotate_90_clockwise,
+                optimize_size=settings.optimize_image_size,
             ).open(document.source, width)
         if kind == "pdf":
             return PdfConverter(

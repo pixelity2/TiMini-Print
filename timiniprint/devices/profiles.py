@@ -269,7 +269,17 @@ class PrinterProfile:
         return self.speed.select(is_text=is_text)
 
     def select_energy(self, *, is_text: bool, blackening: int) -> int:
-        return self.energy.select(is_text=is_text, blackening=blackening)
+        base = self.energy.select(is_text=is_text, blackening=blackening)
+        level = max(1, min(5, blackening))
+        if level == 5:
+            return int(base * 1.15)
+        if level == 4:
+            return int(base * 1.08)
+        if level == 2:
+            return int(base * 0.90)
+        if level == 1:
+            return int(base * 0.80)
+        return base
 
     def select_density(self, *, is_text: bool, blackening: int) -> Optional[int]:
         if self.density is None:

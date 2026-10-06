@@ -532,11 +532,19 @@ class SppBackend:
             with self._lock:
                 _send_all(self._sock, data)
                 return
+
         delay = max(0.0, delay_ms / 1000.0)
         total_bytes = len(data)
-        chunk_count = (total_bytes + chunk_size - 1) // chunk_size if chunk_size else 0
+        effective_chunk_size = chunk_size if chunk_size > 0 else 180
+
+        # For large jobs (> 1.5KB), ensure sufficient inter-chunk pacing delay
+        if total_bytes > 1500 and delay < 0.015:
+            delay = 0.015
+
+        chunk_count = (total_bytes + effective_chunk_size - 1) // effective_chunk_size if effective_chunk_size else 0
         progress_points = _classic_progress_points(chunk_count)
         started = time.monotonic()
+
         self._reporter.debug(
             short="Bluetooth",
             detail=(
@@ -545,14 +553,20 @@ class SppBackend:
                 f"head={data[:16].hex()} tail={data[-16:].hex()}"
             ),
         )
+
         offset = 0
         chunk_index = 0
+        bytes_since_pacing_pause = 0
+
         while offset < len(data):
-            chunk = data[offset : offset + chunk_size]
+            chunk = data[offset : offset + effective_chunk_size]
             with self._lock:
                 _send_all(self._sock, chunk)
+
             offset += len(chunk)
             chunk_index += 1
+            bytes_since_pacing_pause += len(chunk)
+
             if chunk_index in progress_points:
                 elapsed_ms = int((time.monotonic() - started) * 1000)
                 self._reporter.debug(
@@ -562,8 +576,15 @@ class SppBackend:
                         f"bytes={offset}/{total_bytes} elapsed_ms={elapsed_ms}"
                     ),
                 )
-            if delay:
+
+            if delay > 0:
                 time.sleep(delay)
+
+            # Breather pause every ~2KB for thermal printer hardware motor
+            if bytes_since_pacing_pause >= 2048 and offset < len(data):
+                time.sleep(0.12)
+                bytes_since_pacing_pause = 0
+
         elapsed_ms = int((time.monotonic() - started) * 1000)
         self._reporter.debug(
             short="Bluetooth",

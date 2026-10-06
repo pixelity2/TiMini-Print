@@ -1,28 +1,18 @@
-# TiMini Print Bluetooth Printer Tool
-Alternative [desktop](https://github.com/Dejniel/TiMini-Print/releases) and [Android](https://timiniprint.com/) software for Chinese Bluetooth thermal printers that use proprietary protocols (not ESC/POS), as a replacement for apps like “Tiny Print”, “Fun Print”, “Funny Print”, “Dolewa”, “iBleem”, “Luck Jingle”, “Phomemo”, “Print Master”, “InstaPrint”, “ToPrint”, “Eleph-label”, or “NIIMBOT”.
-It supports almost all mini printers! Check the huge list of [supported Bluetooth printer models](#supported-printer-models), or report missing ones.
-It lets you print images, PDFs, or plain text from your computer. It supports both a GUI and a “fire-and-forget” CLI mode, plus [custom integrations](#library-integration)
+# rudietaPRINT
+Modern desktop and mobile software for Bluetooth thermal printers that use proprietary protocols (not ESC/POS), as a replacement for apps like “Tiny Print”, “Fun Print”, “Funny Print”, “Dolewa”, “iBleem”, “Luck Jingle”, “Phomemo”, “Print Master”, “InstaPrint”, “ToPrint”, “Eleph-label”, or “NIIMBOT”.
+It supports almost all mini printers! Check the list of [supported Bluetooth printer models](#supported-printer-models).
+It lets you print images, PDFs, or plain text from your computer. It supports both a GUI and a “fire-and-forget” CLI mode, plus [custom integrations](#library-integration).
 
-These printers are often sold on AliExpress and under generic names such as “thermal printer”, “mini printer”, or “cat printer”.
-TiMini Print works on [Android](https://play.google.com/store/apps/details?id=pl.wtrymiga.timiniprint), Windows, Linux, and macOS as a standalone tool without a system printer driver (it does not emulate a driver or print spooler).
-Unlike similar projects, TiMini Print models printer behavior to match the original apps as closely as possible, down to the packet level
+These printers are often sold under generic names such as “thermal printer”, “mini printer”, or “cat printer”.
+rudietaPRINT works on Android, Windows, Linux, and macOS as a standalone tool without a system printer driver (it does not emulate a driver or print spooler).
+Unlike similar projects, rudietaPRINT models printer behavior to match original apps as closely as possible, down to the packet level.
 
-## Motivation
-I bought a Chinese mini printer and could not find any decent desktop software that met my expectations, so I wrote my own. This is also the kind of work I do professionally. If you need help with a similar problem, you can [contact me](https://inajiffy.eu/) — I can also help with [broader support or custom implementation](#looking-for-broader-support-or-implementation)
-
-![TiMini Print LOGO EMX-040256 Printer Psi Patrol](EMX_040256.jpg)
-
-# We need you!
-- This project is open source! Your small monthly support on [Buy Me a Coffee](https://buymeacoffee.com/dejniel) can make a real difference and help keep it going—even a one-time donation helps. Building and maintaining a project like this takes a lot of time; if you find it useful, please consider supporting it so I can keep improving it: [support the project](https://buymeacoffee.com/dejniel)
-- If you're a developer, contributions and bug reports are always welcome—please jump in. Especially if you use or build on non-Linux systems, please consider contributing fixes or improvements
-
-## Looking for broader support or implementation?
-- If you need security/reverse engineering, broader commercial support, or a custom implementation, feel free to [reach out](https://inajiffy.eu/). I work on broken systems, neglected integrations, and projects that are already end-of-life, unsupported — or simply unsupportable. I also handle custom implementation work that sits outside the usual support model
+![rudietaPRINT LOGO EMX-040256 Printer Psi Patrol](EMX_040256.jpg)
 
 # Requirements
-You can find the latest standalone executable files on the [releases page](https://github.com/Dejniel/TiMini-Print/releases) and choose the asset that starts with `TiMini-Print-GUI-...` or `TiMini-Print-Command-Line-...` for your platform, or you can build the project yourself
+Standalone executable files start with `rudietaPRINT-...` for your platform, or you can build the project yourself.
 
-Theoretically, I support [Android](https://play.google.com/store/apps/details?id=pl.wtrymiga.timiniprint), Windows, macOS, and Linux, but I test builds only on Ubuntu-like and Android systems—if you need to run this elsewhere, please report issues or submit a fix :P
+rudietaPRINT supports Android, Windows, macOS, and Linux.
 
 ## Manual building requirements
 - Python 3.8+
@@ -43,8 +33,8 @@ On Linux, make sure it has execute permission first.
 
 ```bash
 # Replace the filename below with the matching asset for your platform
-chmod +x ./TiMini-Print-GUI-Linux-x86_64
-./TiMini-Print-GUI-Linux-x86_64
+chmod +x ./rudietaPRINT-Linux-x86_64
+./rudietaPRINT-Linux-x86_64
 ```
 
 Or run it from source:
@@ -57,40 +47,57 @@ python3 timiniprint_gui.py
 (the examples use Linux filenames)
 - Print to the first supported Bluetooth printer:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 /path/to/file.pdf
+  ./rudietaPRINT-Linux-x86_64 /path/to/file.pdf
   ```
 
 - Print to a specific Bluetooth printer:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --bluetooth "PRINTER_NAME" /path/to/file.pdf
+  ./rudietaPRINT-Linux-x86_64 --bluetooth "PRINTER_NAME" /path/to/file.pdf
   ```
 
 - Print via a serial port (skip Bluetooth connection):
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --export-printer-config luck_a2 printer.json
-  ./TiMini-Print-Command-Line-Linux-x86_64 --serial /dev/rfcomm0 --printer-config printer.json /path/to/file.pdf
+  ./rudietaPRINT-Linux-x86_64 --export-printer-config luck_a2 printer.json
+  ./rudietaPRINT-Linux-x86_64 --serial /dev/rfcomm0 --printer-config printer.json /path/to/file.pdf
   ```
 
 - Force a specific model for an unsupported or random Bluetooth name:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --list-models
-  ./TiMini-Print-Command-Line-Linux-x86_64 --printer-model luck_a2 /path/to/file.pdf
+  ./rudietaPRINT-Linux-x86_64 --list-models
+  ./rudietaPRINT-Linux-x86_64 --printer-model luck_a2 /path/to/file.pdf
   ```
 
 - Print raw text without creating a file:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --text "Hello from CLI"
+  ./rudietaPRINT-Linux-x86_64 --text "Hello from CLI"
   ```
 
 - List available printer models:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --list-models
+  ./rudietaPRINT-Linux-x86_64 --list-models
   ```
 
 - Scan for supported printers:
   ```bash
-  ./TiMini-Print-Command-Line-Linux-x86_64 --scan
+  ./rudietaPRINT-Linux-x86_64 --scan
   ```
+
+- Start virtual TCP print server (AppSocket port 9100 for native `Ctrl+P` printing):
+  ```bash
+  ./rudietaPRINT-Linux-x86_64 --listen-port 9100
+  ```
+
+- Register system virtual printer in OS (Windows / Linux / macOS):
+  ```bash
+  ./rudietaPRINT-Linux-x86_64 --install-system-printer
+  ```
+
+- Watch a directory for drop-to-print workflow:
+  ```bash
+  ./rudietaPRINT-Linux-x86_64 --watch-dir ./print_spool
+  ```
+
+See [docs/virtual_printer.md](docs/virtual_printer.md) for full system printer setup instructions.
 
 ## Notes
 - If `--bluetooth`, `--printer-model`, and `--printer-config` are omitted, the first supported printer found is used
@@ -99,7 +106,6 @@ python3 timiniprint_gui.py
 - For `--serial`, you must pass `--printer-model MODEL_KEY` or `--printer-config printer.json`
 - `--printer-model KEY` uses a known model key directly; `--printer-config PATH` loads an editable printer config JSON
 - `--export-printer-config KEY PATH` writes a full editable printer config JSON from a known model key or public model name
-- The GUI and standalone CLI release builds check GitHub releases at startup at most once per day; set `TIMINIPRINT_NO_UPDATE_CHECK=1` to disable this
 
 # Notes
 - On first Classic connection on Windows/macOS, the system may request pairing confirmation
@@ -250,4 +256,4 @@ Please report security issues privately as described in [SECURITY.md](SECURITY.m
 
 ## License
 
-TiMini-Print is licensed under the [Apache License 2.0](LICENSE). Copyright and attribution information is available in [NOTICE](NOTICE). Run a release binary with `--licenses`, or use the small `Licenses` link in the GUI, to see all bundled third-party notices.
+rudietaPRINT is licensed under the [Apache License 2.0](LICENSE). Copyright and attribution information is available in [NOTICE](NOTICE). Run a release binary with `--licenses`, or use the small `Licenses` link in the GUI, to see all bundled third-party notices.

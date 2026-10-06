@@ -13,6 +13,7 @@ from typing import Optional, Sequence
 from .. import __version__, reporting
 from ..devices import BluetoothTarget, PrinterCatalog, PrinterDevice, SerialTarget
 from ..licensing import license_text
+from ..printing import DirectoryWatcher, PrintServer, install_system_printer_helper
 from ..printing.connected import connect_printer
 from ..printing.settings import PrintSettings
 from ..protocol import ImageEncoding
@@ -27,7 +28,8 @@ _TRANSPORT_UNSET = object()
 
 def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="TiMini Print: Bluetooth printing for TiMini-compatible thermal printers."
+        prog="rudietaPRINT",
+        description="rudietaPRINT: Bluetooth printing for thermal printers."
     )
     parser.add_argument("path", nargs="?", help="File to print (.png/.jpg/.pdf/.txt)")
     parser.add_argument("--bluetooth", help="Bluetooth name or address (default: first supported printer)")
@@ -46,7 +48,7 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     parser.add_argument("--pdf-pages", metavar="PAGES", help="PDF pages to print (e.g. 1,3-5). Default: all pages")
     parser.add_argument("--page-gap", type=int, metavar="MM", help="Extra vertical gap between document pages in millimeters (default: 5)")
     parser.add_argument("--no-trim-side-margins", action="store_false", dest="trim_side_margins", help="Disable auto-trimming white side margins for images and PDFs")
-    parser.add_argument("--no-trim-top-bottom-margins", action="store_false", dest="trim_top_bottom_margins", help="Disable auto-trimming white top/bottom margins for images and PDFs")
+    parser.add_argument("--optimize-size", action="store_true", help="Auto-rotate landscape images 90 deg to maximize printed size on roll")
     parser.add_argument("--darkness", type=int, choices=range(1, 6), help="Print darkness (1-5)")
     parser.add_argument("--paper", metavar="KEY", help="Select an exact paper preset key supported by this printer model")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose debug logs (CLI only)")
@@ -58,6 +60,10 @@ def parse_args(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     motion_group = parser.add_mutually_exclusive_group()
     motion_group.add_argument("--feed", action="store_true", help="Advance paper")
     motion_group.add_argument("--retract", action="store_true", help="Retract paper")
+    parser.add_argument("--listen-port", type=int, nargs="?", const=9100, metavar="PORT", help="Start virtual TCP print server (default port 9100)")
+    parser.add_argument("--listen-host", default="127.0.0.1", metavar="HOST", help="Host IP to bind print server to (default: 127.0.0.1)")
+    parser.add_argument("--watch-dir", metavar="PATH", help="Watch a directory for dropped files and print them automatically")
+    parser.add_argument("--install-system-printer", action="store_true", help="Register virtual printer in OS (Windows/Linux/macOS) and exit")
     parser.epilog = "If any CLI options/arguments are provided, the GUI will not be launched."
     return parser.parse_args(argv)
 
@@ -210,6 +216,7 @@ def create_print_settings(
     text_wrap: bool = True,
     trim_side_margins: bool = True,
     trim_top_bottom_margins: bool = True,
+    optimize_image_size: bool = False,
     pdf_pages: Optional[str] = None,
     page_gap_mm: int = 5,
     paper_preset_key: Optional[str] = None,
@@ -225,6 +232,7 @@ def create_print_settings(
         text_wrap=text_wrap,
         trim_side_margins=trim_side_margins,
         trim_top_bottom_margins=trim_top_bottom_margins,
+        optimize_image_size=optimize_image_size,
         pdf_pages=pdf_pages,
         page_gap_mm=page_gap_mm,
         paper_preset_key=paper_preset_key,
@@ -245,6 +253,7 @@ def create_print_settings_from_args(args: argparse.Namespace) -> PrintSettings:
         text_wrap=_resolve_text_wrap(args),
         trim_side_margins=_resolve_trim_side_margins(args),
         trim_top_bottom_margins=_resolve_trim_top_bottom_margins(args),
+        optimize_image_size=bool(getattr(args, "optimize_size", False)),
         pdf_pages=_resolve_pdf_pages(args),
         page_gap_mm=_resolve_page_gap(args),
         paper_preset_key=_resolve_paper_preset_key(args),
@@ -267,9 +276,16 @@ async def print_cli_input(connected, args: argparse.Namespace) -> None:
     if text_input is not None:
         await connected.print_text(text_input, settings=settings)
         return
-    if not args.path:
+    if isinstance(args.path, list):
+        paths = [p for p in args.path if p]
+        if not paths:
+            raise RuntimeError("Missing file path")
+        for path in paths:
+            await connected.print_file(path, settings=settings)
+    elif args.path:
+        await connected.print_file(args.path, settings=settings)
+    else:
         raise RuntimeError("Missing file path")
-    await connected.print_file(args.path, settings=settings)
 
 
 async def _resolve_bluetooth_device(
@@ -581,6 +597,76 @@ def paper_motion_serial(args: argparse.Namespace, action: str, reporter: reporti
     return 0
 
 
+def run_server_or_watcher(args: argparse.Namespace, reporter: reporting.Reporter) -> int:
+    catalog = PrinterCatalog.load()
+
+    async def run() -> None:
+        if args.serial:
+            device = _resolve_serial_device(args, catalog)
+            connector = SerialConnector(reporter=reporter)
+        else:
+            device = await _resolve_bluetooth_device(
+                args,
+                catalog,
+                reporter=reporter if args.verbose else None,
+            )
+            connector = BleakBluetoothConnector(reporter=reporter)
+
+        _debug_resolved_device(reporter, device, action="server")
+        connected = await connect_printer(
+            device,
+            connector,
+            reporter=reporter,
+        )
+        settings = create_print_settings_from_args(args)
+        if args.darkness is None:
+            settings.blackening = 5
+        tasks = []
+
+        try:
+            if args.listen_port:
+                server = PrintServer(
+                    connected,
+                    host=args.listen_host,
+                    port=args.listen_port,
+                    settings=settings,
+                    reporter=reporter,
+                )
+                await server.start()
+                reporter.debug("Server", detail=f"Started TCP print server on {args.listen_host}:{args.listen_port}")
+
+            if args.watch_dir:
+                watcher = DirectoryWatcher(
+                    args.watch_dir,
+                    connected,
+                    settings=settings,
+                    reporter=reporter,
+                )
+                tasks.append(asyncio.create_task(watcher.run_forever()))
+                reporter.debug("Watcher", detail=f"Started watching directory: {args.watch_dir}")
+
+            if tasks:
+                await asyncio.gather(*tasks)
+            else:
+                while True:
+                    await asyncio.sleep(3600)
+        finally:
+            try:
+                await connected.disconnect()
+            except Exception as exc:
+                reporter.debug(short="Bluetooth", detail=f"Disconnect cleanup failed: {exc}")
+
+    try:
+        asyncio.run(run())
+    except KeyboardInterrupt:
+        reporter.debug("Server", detail="Received interrupt signal, stopping server...")
+        return 0
+    except Exception as exc:
+        reporter.error(detail=str(exc), exc=exc)
+        return 2
+    return 0
+
+
 def _build_cli_reporter(verbose: bool) -> reporting.Reporter:
     levels = {"warning", "error"}
     if verbose:
@@ -597,9 +683,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     emit_startup_debug(reporter)
     emit_startup_warnings(reporter)
     emit_update_warning(reporter)
-    if args.list_models:
+    if getattr(args, "install_system_printer", False):
+        port = getattr(args, "listen_port", None) or 9100
+        host = getattr(args, "listen_host", None) or "127.0.0.1"
+        ok, msg = install_system_printer_helper(host=host, port=port)
+        if ok:
+            print(f"SUCCESS: {msg}")
+            return 0
+        else:
+            reporter.error(detail=msg)
+            return 2
+    if getattr(args, "list_models", False):
         return list_models()
-    if args.scan:
+    if getattr(args, "scan", False):
         return scan_devices(reporter)
     if args.printer_model and args.printer_config:
         reporter.error(
@@ -631,6 +727,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         except Exception as exc:
             reporter.error(detail=str(exc), exc=exc)
             return 2
+    if getattr(args, "listen_port", None) or getattr(args, "watch_dir", None):
+        return run_server_or_watcher(args, reporter)
     action = _resolve_paper_motion_action(args)
     if action and (args.path or args.text is not None):
         reporter.error(

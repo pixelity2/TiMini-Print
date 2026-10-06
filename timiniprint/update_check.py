@@ -106,11 +106,9 @@ class UpdateChecker:
 
 
 def should_check_for_updates(*, source_builds: bool = False) -> bool:
-    if os.environ.get("TIMINIPRINT_NO_UPDATE_CHECK"):
-        return False
     if os.environ.get("TIMINIPRINT_UPDATE_CHECK"):
         return True
-    return source_builds or bool(getattr(sys, "frozen", False))
+    return False
 
 
 def check_for_updates(

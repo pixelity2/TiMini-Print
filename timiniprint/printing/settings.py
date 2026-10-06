@@ -18,6 +18,7 @@ class PrintSettings:
     lsb_first: Optional[bool] = None
     text_mode: Optional[bool] = None
     rotate_90_clockwise: bool = False
+    optimize_image_size: bool = False
     text_font: Optional[str] = None
     text_columns: Optional[int] = None
     text_wrap: bool = True

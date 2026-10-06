@@ -398,15 +398,48 @@ class GuiLicensesTests(unittest.TestCase):
 
 
 class GuiAndroidLinkTests(unittest.TestCase):
-    def test_open_android_app_opens_store_page(self) -> None:
+    def test_open_android_app_does_not_open_browser(self) -> None:
         gui = TiMiniPrintGUI.__new__(TiMiniPrintGUI)
 
         with patch("timiniprint.app.gui.webbrowser.open") as open_browser:
             gui.open_android_app()
 
-        open_browser.assert_called_once_with(
-            "https://play.google.com/store/apps/details?id=pl.wtrymiga.timiniprint"
-        )
+        open_browser.assert_not_called()
+
+
+class GuiPasteAndDropTests(unittest.TestCase):
+    def test_paste_image_from_clipboard(self) -> None:
+        from PIL import Image
+        gui = TiMiniPrintGUI.__new__(TiMiniPrintGUI)
+        gui.file_paths = []
+        gui.file_var = _FakeVar()
+        gui._on_file_path_change = lambda: None
+        gui.focus_get = lambda: None
+        gui._queue_status = lambda msg: None
+
+        sample_img = Image.new("RGB", (100, 100), "white")
+        with patch("timiniprint.app.gui.ImageGrab.grabclipboard", return_value=sample_img):
+            result = gui._on_paste()
+
+        self.assertEqual(result, "break")
+        self.assertEqual(len(gui.file_paths), 1)
+        self.assertTrue(gui.file_paths[0].endswith(".png"))
+
+    def test_paste_text_from_clipboard(self) -> None:
+        gui = TiMiniPrintGUI.__new__(TiMiniPrintGUI)
+        gui.file_paths = []
+        gui.file_var = _FakeVar()
+        gui._on_file_path_change = lambda: None
+        gui.focus_get = lambda: None
+        gui._queue_status = lambda msg: None
+        gui.clipboard_get = lambda: "Hello Thermal World"
+
+        with patch("timiniprint.app.gui.ImageGrab.grabclipboard", return_value=None):
+            result = gui._on_paste()
+
+        self.assertEqual(result, "break")
+        self.assertEqual(len(gui.file_paths), 1)
+        self.assertTrue(gui.file_paths[0].endswith(".txt"))
 
 
 class _InlineThread:

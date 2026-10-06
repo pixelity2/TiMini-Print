@@ -38,6 +38,28 @@ class RenderingImageConverterTests(unittest.TestCase):
 
         self.assertEqual(pages[0].image.size, (384, 1536))
 
+    def test_optimize_size_auto_rotates_landscape_images(self) -> None:
+        # Landscape image: 800 width > 200 height
+        source_landscape = Image.new("RGB", (800, 200), "black")
+        converter = ImageConverter(
+            image_loader=Mock(return_value=source_landscape),
+            optimize_size=True,
+        )
+        pages = converter.load("landscape.png", 384)
+        # Rotated to (200, 800), scaled to width 384 -> height 1536
+        self.assertEqual(pages[0].image.size, (384, 1536))
+
+    def test_optimize_size_does_not_rotate_portrait_images(self) -> None:
+        # Portrait image: 200 width < 800 height
+        source_portrait = Image.new("RGB", (200, 800), "black")
+        converter = ImageConverter(
+            image_loader=Mock(return_value=source_portrait),
+            optimize_size=True,
+        )
+        pages = converter.load("portrait.png", 384)
+        # Keeps (200, 800), scaled to width 384 -> height 1536
+        self.assertEqual(pages[0].image.size, (384, 1536))
+
 
 if __name__ == "__main__":
     unittest.main()
