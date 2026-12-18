@@ -16,7 +16,7 @@ Catalog data lives in `timiniprint/data`:
 
 ## Supported Models
 
-A supported model entry represents a source-backed printer model that TiMini can print with. It contains:
+A supported model entry represents a source-backed printer model that rudietaPrint can print with. It contains:
 
 - `model_key`: stable public model key used by CLI/configs/manual selection
 - optional `marketing_names`: product/store/manual aliases

@@ -24,7 +24,7 @@ import com.example.timiniprintservice.data.AppDataRepository
 @SuppressLint("MissingPermission")
 class TiMiniPrinterDiscoverySession(private val printService: PrintService) : PrinterDiscoverySession() {
 
-    private val TAG = "TiMiniPrintDiscovery"
+    private val TAG = "rudietaPrintDiscovery"
     private val mainHandler = Handler(Looper.getMainLooper())
     private val catalog = PrinterCatalog.getInstance(printService)
     private val repo = AppDataRepository.getInstance(printService)

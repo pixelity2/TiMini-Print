@@ -1,12 +1,12 @@
 name: Missing printer support
-description: Request support for a printer that TiMini does not detect or does not list.
+description: Request support for a printer that rudietaPrint does not detect or does not list.
 title: "Missing printer: "
 labels: [enhancement]
 body:
   - type: markdown
     attributes:
       value: |
-        Use this when your printer is not detected, is not listed, or TiMini does not have a matching profile for it.
+        Use this when your printer is not detected, is not listed, or rudietaPrint does not have a matching profile for it.
 
         Keep one issue focused on one problem.
 
@@ -17,7 +17,7 @@ body:
         Run this scan and paste the full output below:
 
         ```bash
-        ./TiMini-Print-Command-Line-Linux-x86_64 -v --scan
+        ./rudietaPRINT-Linux-x86_64 -v --scan
         ```
 
         If you can attach a Bluetooth/HCI dump of one small print from the original app, it will usually make adding support much faster.

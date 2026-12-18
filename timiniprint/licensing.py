@@ -23,6 +23,14 @@ _STATIC_LICENSE_FALLBACK_FAMILIES = (
 )
 
 
+RUDIETA_ATTRIBUTION = (
+    "rudietaPRINT\n"
+    "Modified by Rudieta eServices L.L.C., made for rudietaPOS.\n"
+    "Original creator: Daniel Banecki (TiMini-Print).\n"
+    "Licensed under the Apache License, Version 2.0."
+)
+
+
 def license_text() -> str:
     if _BUNDLED_LICENSES.is_file():
         return _BUNDLED_LICENSES.read_text(encoding="utf-8")

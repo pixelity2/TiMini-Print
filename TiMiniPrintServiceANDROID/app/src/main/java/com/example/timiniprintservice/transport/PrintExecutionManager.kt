@@ -132,4 +132,120 @@ object PrintExecutionManager {
             throw e
         }
     }
+
+    @SuppressLint("MissingPermission")
+    fun feedPaper(
+        context: Context,
+        deviceAddress: String,
+        dots: Int = 80
+    ) {
+        sendMotion(context, deviceAddress, "feed", dots)
+    }
+
+    @SuppressLint("MissingPermission")
+    fun retractPaper(
+        context: Context,
+        deviceAddress: String,
+        dots: Int = 80
+    ) {
+        sendMotion(context, deviceAddress, "retract", dots)
+    }
+
+    fun buildPaperMotionPacket(protocolFamily: String, action: String, dots: Int = 80): ByteArray {
+        val family = protocolFamily.lowercase().trim()
+        val isFeed = action.equals("feed", ignoreCase = true)
+        val cmd = if (isFeed) 0xA1 else 0xA0
+        val stepLo = (dots and 0xFF).toByte()
+        val stepHi = ((dots shr 8) and 0xFF).toByte()
+        val payload = byteArrayOf(stepLo, stepHi)
+
+        return when (family) {
+            "v5c" -> {
+                com.example.timiniprintservice.protocol.makeFramedPacket(
+                    byteArrayOf(0x56.toByte(), 0x88.toByte()),
+                    cmd,
+                    payload
+                )
+            }
+            "tiny_prefixed" -> {
+                com.example.timiniprintservice.protocol.makeFramedPacket(
+                    byteArrayOf(0x12.toByte(), 0x51.toByte(), 0x78.toByte()),
+                    cmd,
+                    payload
+                )
+            }
+            "v5x" -> {
+                com.example.timiniprintservice.protocol.makeFramedPacket(
+                    byteArrayOf(0x22.toByte(), 0x21.toByte()),
+                    cmd,
+                    payload
+                )
+            }
+            "v5g", "tiny" -> {
+                com.example.timiniprintservice.protocol.makeFramedPacket(
+                    byteArrayOf(0x51.toByte(), 0x78.toByte()),
+                    cmd,
+                    payload
+                )
+            }
+            else -> {
+                // ESC/POS: ESC J n (feed n dots), ESC j n (reverse feed n dots)
+                if (isFeed) {
+                    byteArrayOf(0x1B, 0x4A, (dots.coerceIn(1, 255)).toByte())
+                } else {
+                    byteArrayOf(0x1B, 0x6A, (dots.coerceIn(1, 255)).toByte())
+                }
+            }
+        }
+    }
+
+    @SuppressLint("MissingPermission")
+    private fun sendMotion(
+        context: Context,
+        deviceAddress: String,
+        action: String,
+        dots: Int
+    ) {
+        val bluetoothManager = context.getSystemService(Context.BLUETOOTH_SERVICE) as? BluetoothManager
+            ?: throw IOException("BluetoothManager unavailable")
+        val bluetoothAdapter: BluetoothAdapter = bluetoothManager.adapter
+            ?: throw IOException("Bluetooth adapter not found")
+
+        if (!bluetoothAdapter.isEnabled) {
+            throw IOException("Bluetooth is not enabled")
+        }
+
+        val device = bluetoothAdapter.getRemoteDevice(deviceAddress)
+            ?: throw IOException("Could not find Bluetooth device for address $deviceAddress")
+
+        val catalog = PrinterCatalog.getInstance(context)
+        val prefs = AppDataRepository.getInstance(context).preferences.value
+
+        val effectiveProfile: PrinterProfile = when {
+            !prefs.selectedProfileKey.isNullOrEmpty() && prefs.selectedPrinterAddress.equals(deviceAddress, ignoreCase = true) -> {
+                catalog.getProfile(prefs.selectedProfileKey)
+            }
+            else -> {
+                val effectiveName = if (prefs.selectedPrinterAddress.equals(deviceAddress, ignoreCase = true)) {
+                    prefs.selectedPrinterName ?: device.name
+                } else {
+                    device.name
+                }
+                catalog.detect(effectiveName, device.address).profile
+            }
+        }
+
+        val motionPacket = buildPaperMotionPacket(effectiveProfile.protocolFamily, action, dots)
+        val connection = PrinterConnector.getOrConnect(context, device, effectiveProfile)
+        try {
+            connection.send(
+                data = motionPacket,
+                chunkSize = effectiveProfile.chunkSize,
+                delayMs = effectiveProfile.delayMs
+            )
+        } catch (e: Exception) {
+            PrinterConnector.invalidateConnection()
+            throw e
+        }
+    }
 }

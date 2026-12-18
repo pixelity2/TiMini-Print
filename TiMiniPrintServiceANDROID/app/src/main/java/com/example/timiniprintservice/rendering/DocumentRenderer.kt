@@ -309,7 +309,7 @@ object DocumentRenderer {
     }
 
     /**
-     * Stamped "KOPJE" / "COPY" banner across the top of a reprint ticket.
+     * Stamped "*** KOPJE / COPY / KOPIJA ***" banner across both the top and bottom of a reprint ticket.
      */
     fun applyCopyWatermark(
         bitmap: Bitmap,
@@ -317,39 +317,44 @@ object DocumentRenderer {
         copyNumber: Int = 1
     ): Bitmap {
         val width = bitmap.width
-        val label = if (isAlbanian) {
-            if (copyNumber > 1) "*** KOPJE #$copyNumber ***" else "*** KOPJE ***"
+        val label = if (copyNumber > 1) {
+            "*** KOPJE / COPY / KOPIJA #$copyNumber ***"
         } else {
-            if (copyNumber > 1) "*** COPY #$copyNumber ***" else "*** COPY ***"
+            "*** KOPJE / COPY / KOPIJA ***"
         }
 
         val bannerHeight = 58
-        val newHeight = bitmap.height + bannerHeight
+        val newHeight = bitmap.height + (bannerHeight * 2)
         val result = Bitmap.createBitmap(width, newHeight, Bitmap.Config.ARGB_8888)
         val canvas = Canvas(result)
         canvas.drawColor(Color.WHITE)
 
         val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
             color = Color.BLACK
-            textSize = 24f
+            textSize = kotlin.math.min(20f, (width - 20) / 20f)
             typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
             textAlign = Paint.Align.CENTER
         }
 
         val linePaint = Paint().apply {
             color = Color.BLACK
-            strokeWidth = 3f
+            strokeWidth = 2.5f
         }
 
-        // Top line
+        // Top Banner
         canvas.drawLine(10f, 10f, (width - 10).toFloat(), 10f, linePaint)
-        // Center label
         canvas.drawText(label, width / 2f, 38f, paint)
-        // Bottom line
         canvas.drawLine(10f, 48f, (width - 10).toFloat(), 48f, linePaint)
 
-        // Draw original content below banner
+        // Middle Content
         canvas.drawBitmap(bitmap, 0f, bannerHeight.toFloat(), null)
+
+        // Bottom Banner
+        val bottomBaseY = bitmap.height + bannerHeight
+        canvas.drawLine(10f, bottomBaseY + 10f, (width - 10).toFloat(), bottomBaseY + 10f, linePaint)
+        canvas.drawText(label, width / 2f, bottomBaseY + 38f, paint)
+        canvas.drawLine(10f, bottomBaseY + 48f, (width - 10).toFloat(), bottomBaseY + 48f, linePaint)
+
         return result
     }
 

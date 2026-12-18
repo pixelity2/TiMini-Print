@@ -200,7 +200,7 @@ class ElephRuntimeController(RuntimeController):
                     self._state.reprint_requested = True
                 session.report_warning(
                     short="Eleph reprint requested",
-                    detail="Printer requested a reprint; TiMini will not replay the job automatically.",
+                    detail="Printer requested a reprint; rudietaPrint will not replay the job automatically.",
                 )
 
     def diagnostic_fields(self, device: PrinterDevice) -> tuple[str, ...]:

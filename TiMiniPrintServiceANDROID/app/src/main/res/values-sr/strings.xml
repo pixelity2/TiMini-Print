@@ -1,0 +1,74 @@
+<resources>
+    <string name="app_name">rudietaPRINT</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_printers">Štampači</string>
+    <string name="nav_history">Istorija</string>
+    <string name="nav_settings">Podešavanja</string>
+
+    <string name="btn_print">ŠTAMPAJ SADA</string>
+    <string name="btn_feed">Izbaci Papir</string>
+    <string name="btn_retract">Uvuci Papir</string>
+    <string name="btn_connect">Poveži se</string>
+    <string name="btn_disconnect">Prekini vezu</string>
+    <string name="btn_active">AKTIVAN</string>
+    <string name="btn_use_this">Koristi ovaj</string>
+    <string name="btn_test_print">Test Štampa</string>
+    <string name="btn_change_model">Promeni Model</string>
+    <string name="btn_scan">Skeniraj Štampače</string>
+    <string name="btn_scanning">Skeniranje...</string>
+    <string name="btn_clear_all">Očisti Sve</string>
+    <string name="btn_reprint">Štampaj KOPIJU</string>
+    <string name="btn_close">Zatvori</string>
+    <string name="btn_reset">Resetuj</string>
+    <string name="btn_select">Izaberi</string>
+    <string name="btn_change">Promeni</string>
+
+    <string name="studio_tab_image">Slika</string>
+    <string name="studio_tab_pdf">PDF Dokument</string>
+    <string name="studio_tab_text">Tekstualna Beleška</string>
+    <string name="studio_target_printer">Štampač: %1$s</string>
+    <string name="studio_no_printer">Nema Povezanog Štampača</string>
+    <string name="studio_tap_to_connect">Dodirnite za pretragu &amp; povezivanje</string>
+    <string name="studio_choose_photo">Izaberi Sliku</string>
+    <string name="studio_choose_pdf">Izaberi PDF</string>
+    <string name="studio_print_options">Podešavanja Štampe</string>
+    <string name="studio_print_method">Metod Štampe</string>
+    <string name="method_graphical">Grafički (Raster - Najbolji Kvalitet)</string>
+    <string name="method_ascii">ASCII (Direktan Tekst - Veoma Brzo)</string>
+    <string name="method_graphical_chip">Grafički (Raster)</string>
+    <string name="method_ascii_chip">ASCII (Tekst)</string>
+    <string name="studio_dither_mode">Algoritam Senčenja</string>
+    <string name="studio_contrast">Kontrast: %1$s</string>
+    <string name="studio_invert">Invertuj Crno &amp; Belo</string>
+    <string name="studio_rotate_90">Rotiraj 90°</string>
+    <string name="studio_auto_rotate">Prilagodi horizontalne slike</string>
+    <string name="studio_trim_margins">Ukloni bočne margine</string>
+    <string name="studio_trim_vertical">Ukloni vertikalne margine</string>
+    <string name="studio_darkness">Zatamnjenje</string>
+    <string name="studio_feed_lines">Linije Papira</string>
+
+    <string name="printers_title">Pronađeni Štampači</string>
+    <string name="printers_subtitle">Bluetooth BLE &amp; Klasični termalni štampači</string>
+    <string name="printers_paired">Upareni Uređaji</string>
+    <string name="printers_nearby">Pronađeni u Blizini</string>
+    <string name="printers_no_devices">Nije pronađen nijedan štampač</string>
+    <string name="printers_mac">MAC: %1$s</string>
+
+    <string name="settings_title">Podešavanja &amp; Postavke</string>
+    <string name="settings_subtitle">Globalna podešavanja, jezik i tema</string>
+    <string name="settings_language">Jezik</string>
+    <string name="settings_theme">Tema</string>
+    <string name="theme_system">Sistemska</string>
+    <string name="theme_light">Svetla (Light)</string>
+    <string name="theme_dark">Tamna (Dark)</string>
+    <string name="settings_darkness_title">Standardno Zatamnjenje Štampe</string>
+    <string name="settings_contrast_title">Standardni Kontrast Štampe</string>
+    <string name="settings_about_title">O Aplikaciji &amp; Licence</string>
+    <string name="settings_attribution">rudietaPRINT\nModifikovano od strane Rudieta eServices L.L.C., napravljeno za rudietaPOS.\nOriginalni autor: Daniel Banecki (TiMini-Print).\nLicencirano pod Apache License 2.0.</string>
+
+    <string name="history_title">Istorija Štampanja</string>
+    <string name="history_subtitle">Istorija &amp; Ponovna Štampa (KOPIJA)</string>
+    <string name="history_retention">Automatsko brisanje istorije:</string>
+    <string name="history_reprint_kopje">Štampaj KOPIJU</string>
+    <string name="badge_kopje">*** KOPJE / COPY / KOPIJA ***</string>
+</resources>

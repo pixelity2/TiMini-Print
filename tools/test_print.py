@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""TiMini Print test pattern using the public object API."""
+"""rudietaPrint test pattern using the public object API."""
 from __future__ import annotations
 
 import argparse
@@ -39,7 +39,7 @@ RETRACT_RIGHT_OFFSET = (-RETRACT_BLOCK_HEIGHT // 2) + 1
 
 
 def parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description="TiMini Print: test pattern via app pipeline")
+    parser = argparse.ArgumentParser(description="rudietaPrint: test pattern via app pipeline")
     parser.add_argument("--bluetooth", help="Bluetooth name or address to use")
     parser.add_argument("--serial", metavar="PATH", help="Serial port path to bypass Bluetooth")
     parser.add_argument(

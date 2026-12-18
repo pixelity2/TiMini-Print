@@ -8,12 +8,15 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
+from timiniprint import __version__
 from timiniprint.update_check import (
     ReleaseInfo,
     UpdateChecker,
     check_for_updates,
+    fetch_latest_release_from_github,
     is_newer_version,
     release_url_for_version,
+    should_check_for_updates,
 )
 from timiniprint.app_settings import AppSettings
 
@@ -240,6 +243,50 @@ class UpdateCheckTests(unittest.TestCase):
             parser = configparser.ConfigParser()
             parser.read(settings_path, encoding="utf-8")
             self.assertEqual(parser.get("update", "last_checked_at"), "2026-06-05T12:00:00Z")
+
+    def test_rebranded_environment_variables(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            settings_path = Path(tmpdir) / "settings.ini"
+            settings_path.write_text("[update]\nenabled = true\n", encoding="utf-8")
+
+            # RUDIETAPRINT_NO_UPDATE_CHECK disables check
+            with patch.dict(os.environ, {"RUDIETAPRINT_NO_UPDATE_CHECK": "1", "TIMINIPRINT_NO_UPDATE_CHECK": ""}):
+                result = check_for_updates(
+                    settings_path=settings_path,
+                    fetch_latest_release=lambda _t: self.fail("network fetch should not run"),
+                )
+                self.assertIsNone(result)
+
+            # RUDIETAPRINT_UPDATE_CHECK enables check
+            with patch.dict(os.environ, {"RUDIETAPRINT_UPDATE_CHECK": "1", "TIMINIPRINT_UPDATE_CHECK": ""}):
+                self.assertTrue(should_check_for_updates())
+
+    def test_fetch_latest_release_from_github_uses_rebranded_user_agent(self) -> None:
+        captured_requests = []
+
+        class DummyResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                pass
+
+            def read(self):
+                return b'{"tag_name": "v1.0"}'
+
+        def fake_urlopen(req, timeout=2.0):
+            captured_requests.append(req)
+            return DummyResponse()
+
+        with patch("urllib.request.urlopen", side_effect=fake_urlopen):
+            info = fetch_latest_release_from_github(timeout_sec=1.5)
+
+        self.assertEqual(info.version, "v1.0")
+        self.assertEqual(len(captured_requests), 1)
+        req = captured_requests[0]
+        # urllib stores headers capitalized or lower depending on python version
+        ua = req.headers.get("User-agent") or req.headers.get("User-Agent")
+        self.assertEqual(ua, f"rudietaPRINT/{__version__}")
 
 
 if __name__ == "__main__":

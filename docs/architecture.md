@@ -1,6 +1,6 @@
 # Architecture
 
-Read [protocol.md](protocol.md) first if you want to use TiMini-Print from your own code. Read [catalog.md](catalog.md) for profile/model JSON data. This document is about package boundaries and where code belongs.
+Read [protocol.md](protocol.md) first if you want to use rudietaPrint from your own code. Read [catalog.md](catalog.md) for profile/model JSON data. This document is about package boundaries and where code belongs.
 
 ## Runtime Flow
 

@@ -11,6 +11,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.res.stringResource
+import com.example.timiniprintservice.R
 import com.example.timiniprintservice.catalog.PrinterCatalog
 import com.example.timiniprintservice.data.AppDataRepository
 import com.example.timiniprintservice.rendering.DitherMode
@@ -35,17 +37,97 @@ fun SettingsScreen(
             .padding(16.dp)
     ) {
         Text(
-            text = "Settings & Preferences",
+            text = stringResource(R.string.settings_title),
             style = MaterialTheme.typography.headlineSmall,
             fontWeight = FontWeight.Bold
         )
         Text(
-            text = "Global printer, print dialog, and dithering defaults",
+            text = stringResource(R.string.settings_subtitle),
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.primary
         )
 
         Spacer(modifier = Modifier.height(16.dp))
+
+        // Language Selection Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_language),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = prefs.appLanguage == "en",
+                        onClick = { repo.setLanguage("en") },
+                        label = { Text("English") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = prefs.appLanguage == "sq",
+                        onClick = { repo.setLanguage("sq") },
+                        label = { Text("Shqip") },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = prefs.appLanguage == "sr",
+                        onClick = { repo.setLanguage("sr") },
+                        label = { Text("Srpski") },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
+
+        // Theme Mode Selection Card
+        Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = stringResource(R.string.settings_theme),
+                    style = MaterialTheme.typography.titleMedium,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = prefs.themeMode == "SYSTEM",
+                        onClick = { repo.setThemeMode("SYSTEM") },
+                        label = { Text(stringResource(R.string.theme_system)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = prefs.themeMode == "LIGHT",
+                        onClick = { repo.setThemeMode("LIGHT") },
+                        label = { Text(stringResource(R.string.theme_light)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    FilterChip(
+                        selected = prefs.themeMode == "DARK",
+                        onClick = { repo.setThemeMode("DARK") },
+                        label = { Text(stringResource(R.string.theme_dark)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(12.dp))
 
         // Default Darkness
         Card(
@@ -54,7 +136,7 @@ fun SettingsScreen(
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = "Default Print Darkness",
+                    text = stringResource(R.string.settings_darkness_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
@@ -90,7 +172,7 @@ fun SettingsScreen(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Text(
-                        text = "Default Print Contrast",
+                        text = stringResource(R.string.settings_contrast_title),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
@@ -287,24 +369,26 @@ fun SettingsScreen(
 
         Spacer(modifier = Modifier.height(16.dp))
 
-        // About & Catalog Information
+        // About & License Card
         Card(
             modifier = Modifier.fillMaxWidth(),
             colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
         ) {
             Column(modifier = Modifier.padding(16.dp)) {
                 Text(
-                    text = "rudietaPRINT Mobile",
+                    text = stringResource(R.string.settings_about_title),
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Bold
                 )
+                Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "Universal Bluetooth Thermal Printer Tool",
-                    style = MaterialTheme.typography.bodySmall
+                    text = stringResource(R.string.settings_attribution),
+                    style = MaterialTheme.typography.bodyMedium,
+                    lineHeight = 20.sp
                 )
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 HorizontalDivider()
-                Spacer(modifier = Modifier.height(8.dp))
+                Spacer(modifier = Modifier.height(10.dp))
                 Text(
                     text = "• Supported printer models: ${catalog.getAllModels().size}\n" +
                            "• Supported protocols: V5G, V5X, V5C, Tiny Print, Funny LX, Phomemo, Luck Normal, Niimbot, TSPL, ESC/POS\n" +

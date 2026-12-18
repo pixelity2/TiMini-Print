@@ -23,7 +23,9 @@ data class PrinterPreferences(
     val trimVerticalMargins: Boolean = true,
     val studioInputMode: String = "IMAGE",
     val studioNoteText: String = "rudietaPRINT Note\n• Item 1\n• Item 2\n• Done!",
-    val historyRetentionHours: Int = 168 // Default: 7 days (0 = Never, 1, 24, 168, 720)
+    val historyRetentionHours: Int = 168, // Default: 7 days (0 = Never, 1, 24, 168, 720)
+    val appLanguage: String = "en",
+    val themeMode: String = "SYSTEM"
 )
 
 interface DataRepository {
@@ -42,6 +44,8 @@ interface DataRepository {
     fun setStudioInputMode(mode: String)
     fun setStudioNoteText(text: String)
     fun setHistoryRetentionHours(hours: Int)
+    fun setLanguage(lang: String)
+    fun setThemeMode(mode: String)
 }
 
 class AppDataRepository(context: Context) : DataRepository {
@@ -72,7 +76,9 @@ class AppDataRepository(context: Context) : DataRepository {
             trimVerticalMargins = prefs.getBoolean("trim_vertical_margins", true),
             studioInputMode = prefs.getString("studio_input_mode", "IMAGE") ?: "IMAGE",
             studioNoteText = prefs.getString("studio_note_text", "rudietaPRINT Note\n• Item 1\n• Item 2\n• Done!") ?: "rudietaPRINT Note\n• Item 1\n• Item 2\n• Done!",
-            historyRetentionHours = prefs.getInt("history_retention_hours", 168)
+            historyRetentionHours = prefs.getInt("history_retention_hours", 168),
+            appLanguage = prefs.getString("app_language", "en") ?: "en",
+            themeMode = prefs.getString("theme_mode", "SYSTEM") ?: "SYSTEM"
         )
     }
 
@@ -148,6 +154,16 @@ class AppDataRepository(context: Context) : DataRepository {
 
     override fun setHistoryRetentionHours(hours: Int) {
         prefs.edit().putInt("history_retention_hours", hours).apply()
+        _preferences.value = loadPreferences()
+    }
+
+    override fun setLanguage(lang: String) {
+        prefs.edit().putString("app_language", lang).apply()
+        _preferences.value = loadPreferences()
+    }
+
+    override fun setThemeMode(mode: String) {
+        prefs.edit().putString("theme_mode", mode).apply()
         _preferences.value = loadPreferences()
     }
 

@@ -143,12 +143,13 @@ class PrintHistory:
                     pass
 
     def create_copy_file(self, entry: HistoryRecord) -> Optional[Path]:
-        """Creates a temporary file stamped with '*** KOPJE ***' for reprinting."""
+        """Creates a temporary file stamped with '*** KOPJE / COPY / KOPIJA ***' at top and bottom for reprinting."""
         if not entry.cached_file or not os.path.exists(entry.cached_file):
             return None
 
         copy_num = entry.copy_number + 1
-        label = "*** KOPJE ***" if copy_num <= 1 else f"*** KOPJE #{copy_num} ***"
+        suffix = f" (#{copy_num})" if copy_num > 1 else ""
+        label = f"*** KOPJE / COPY / KOPIJA{suffix} ***"
 
         cached_path = Path(entry.cached_file)
         ext = cached_path.suffix.lower()
@@ -158,19 +159,29 @@ class PrintHistory:
             try:
                 with Image.open(cached_path) as img:
                     img = img.convert("RGB")
-                    banner_h = max(40, int(img.width * 0.1))
-                    watermarked = Image.new("RGB", (img.width, img.height + banner_h), (255, 255, 255))
+                    banner_h = max(44, int(img.width * 0.11))
+                    total_h = img.height + (banner_h * 2)
+                    watermarked = Image.new("RGB", (img.width, total_h), (255, 255, 255))
                     draw = ImageDraw.Draw(watermarked)
                     try:
-                        font = ImageFont.truetype("arial.ttf", size=max(16, int(banner_h * 0.45)))
+                        font = ImageFont.truetype("arial.ttf", size=max(14, int(banner_h * 0.38)))
                     except Exception:
                         font = ImageFont.load_default()
                     bbox = draw.textbbox((0, 0), label, font=font)
                     tw = bbox[2] - bbox[0]
                     th = bbox[3] - bbox[1]
+
+                    # Top banner
                     draw.text(((img.width - tw) // 2, (banner_h - th) // 2), label, fill=(0, 0, 0), font=font)
                     draw.line([(0, banner_h - 2), (img.width, banner_h - 2)], fill=(0, 0, 0), width=2)
+
+                    # Original Image content
                     watermarked.paste(img, (0, banner_h))
+
+                    # Bottom banner
+                    bottom_y = banner_h + img.height
+                    draw.line([(0, bottom_y + 2), (img.width, bottom_y + 2)], fill=(0, 0, 0), width=2)
+                    draw.text(((img.width - tw) // 2, bottom_y + (banner_h - th) // 2), label, fill=(0, 0, 0), font=font)
 
                     tmp_file = self.storage_dir / f"copy_{entry.id}_{int(time.time())}.png"
                     watermarked.save(tmp_file, format="PNG")
@@ -182,7 +193,10 @@ class PrintHistory:
         if ext in (".txt", ".md", ".log"):
             try:
                 content = cached_path.read_text(encoding="utf-8")
-                watermarked_content = f"================================\n        {label}\n================================\n\n{content}"
+                border = "=" * 36
+                top_banner = f"{border}\n    {label}\n{border}\n\n"
+                bottom_banner = f"\n\n{border}\n    {label}\n{border}"
+                watermarked_content = f"{top_banner}{content}{bottom_banner}"
                 tmp_file = self.storage_dir / f"copy_{entry.id}_{int(time.time())}.txt"
                 tmp_file.write_text(watermarked_content, encoding="utf-8")
                 return tmp_file

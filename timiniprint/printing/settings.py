@@ -73,6 +73,7 @@ class PrintSettings:
     v5x_gamma_value: Optional[float] = None
     v5c_gamma_handle: bool = True
     v5c_gamma_value: Optional[float] = None
+    contrast: str = "default"
 
     def __post_init__(self) -> None:
         if self.image_mode is not None:

@@ -4,7 +4,7 @@ from dataclasses import dataclass
 from io import BytesIO
 from typing import Callable, Optional
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageEnhance, ImageOps
 
 from ..devices.device import PrinterDevice
 from ..protocol import ImagePipelineConfig, PageFlow
@@ -271,7 +271,17 @@ class DocumentRenderer:
         with self._open_source(plan.document, plan.kind, device, settings) as source:
             if page.index < 0 or page.index >= source.page_count:
                 raise IndexError(f"Document page out of range: {page.number}")
-            return self._apply_paper_layout(source.page(page.index), paper)
+            vendor_page = self._apply_paper_layout(source.page(page.index), paper)
+            if getattr(settings, "contrast", "default") and settings.contrast != "default":
+                factors = {"high": 1.4, "extreme": 1.8, "ultra": 2.2}
+                factor = factors.get(settings.contrast, 1.0)
+                if factor != 1.0 and vendor_page.image.mode != "1":
+                    img_to_enhance = vendor_page.image
+                    if img_to_enhance.mode not in ("L", "RGB", "RGBA"):
+                        img_to_enhance = img_to_enhance.convert("RGB")
+                    enhanced_img = ImageEnhance.Contrast(img_to_enhance).enhance(factor)
+                    vendor_page = Page(image=enhanced_img, dither=vendor_page.dither, is_text=vendor_page.is_text)
+            return vendor_page
 
     def _apply_paper_layout(self, page: Page, paper: ResolvedPaper) -> Page:
         image = page.image

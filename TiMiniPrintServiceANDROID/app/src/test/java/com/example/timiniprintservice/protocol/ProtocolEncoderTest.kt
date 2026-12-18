@@ -85,4 +85,37 @@ class ProtocolEncoderTest {
         assertEquals(0x1B.toByte(), payload[0])
         assertEquals(0x40.toByte(), payload[1])
     }
+
+    @Test
+    fun testBuildPaperMotionPacket() {
+        val feedV5g = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("v5g", "feed", 80)
+        assertEquals(0x51.toByte(), feedV5g[0])
+        assertEquals(0x78.toByte(), feedV5g[1])
+        assertEquals(0xA1.toByte(), feedV5g[2])
+
+        val retractV5g = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("v5g", "retract", 80)
+        assertEquals(0x51.toByte(), retractV5g[0])
+        assertEquals(0x78.toByte(), retractV5g[1])
+        assertEquals(0xA0.toByte(), retractV5g[2])
+
+        val feedV5x = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("v5x", "feed", 80)
+        assertEquals(0x22.toByte(), feedV5x[0])
+        assertEquals(0x21.toByte(), feedV5x[1])
+        assertEquals(0xA1.toByte(), feedV5x[2])
+
+        val retractV5x = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("v5x", "retract", 80)
+        assertEquals(0x22.toByte(), retractV5x[0])
+        assertEquals(0x21.toByte(), retractV5x[1])
+        assertEquals(0xA0.toByte(), retractV5x[2])
+
+        val feedEsc = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("esc_pos", "feed", 50)
+        assertEquals(0x1B.toByte(), feedEsc[0])
+        assertEquals(0x4A.toByte(), feedEsc[1])
+        assertEquals(50.toByte(), feedEsc[2])
+
+        val retractEsc = com.example.timiniprintservice.transport.PrintExecutionManager.buildPaperMotionPacket("esc_pos", "retract", 50)
+        assertEquals(0x1B.toByte(), retractEsc[0])
+        assertEquals(0x6A.toByte(), retractEsc[1])
+        assertEquals(50.toByte(), retractEsc[2])
+    }
 }

@@ -1,4 +1,4 @@
-# TiMini-Print Agent Guidelines
+# rudietaPrint Agent Guidelines
 
 These notes are for contributors and coding agents working in this repository.
 They describe public project architecture and PR expectations. Keep private

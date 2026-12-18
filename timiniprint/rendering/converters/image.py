@@ -22,6 +22,7 @@ class ImageConverter(RasterConverter):
             rotation_degrees=rotation_degrees,
         )
         self._image_loader = image_loader or self.load_image
+        self._rotate_90_clockwise = rotate_90_clockwise or (rotation_degrees == 90)
         self._optimize_size = optimize_size
 
     def open(self, path: str, width: int) -> PageSource:

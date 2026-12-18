@@ -77,7 +77,9 @@ class PrintHistoryTests(unittest.TestCase):
         self.assertTrue(copy_file.exists())
 
         content = copy_file.read_text(encoding="utf-8")
-        self.assertIn("*** KOPJE ***", content)
+        self.assertIn("KOPJE", content)
+        self.assertIn("COPY", content)
+        self.assertIn("KOPIJA", content)
         self.assertIn("Receipt #1234", content)
 
     def test_create_kopje_watermark_image(self) -> None:

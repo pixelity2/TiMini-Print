@@ -1,6 +1,6 @@
 # Protocol / Integration Guide
 
-Start here if you want to use TiMini-Print from your own code. This document is intentionally about usage flow, not catalog internals.
+Start here if you want to use rudietaPrint from your own code. This document is intentionally about usage flow, not catalog internals.
 
 The normal path is:
 
@@ -13,7 +13,7 @@ For package boundaries, read [architecture.md](architecture.md). For profile/mod
 
 ## Mental Model
 
-`PrinterDevice` describes one printer as TiMini intends to use it: selected profile, protocol family, protocol variant, image pipeline, runtime settings, paper presets, and optional transport target.
+`PrinterDevice` describes one printer as rudietaPrint intends to use it: selected profile, protocol family, protocol variant, image pipeline, runtime settings, paper presets, and optional transport target.
 
 A connector opens a low-level transport connection for that device. The built-in connectors are:
 
@@ -165,7 +165,7 @@ Classic/SPP writes do not use these BLE hooks.
 
 ## Choose A Bluetooth Printer
 
-Use `scan_devices()` when you want printable devices that TiMini can resolve automatically.
+Use `scan_devices()` when you want printable devices that rudietaPrint can resolve automatically.
 
 ```python
 devices = await discovery.scan_devices()
@@ -211,7 +211,7 @@ For normal user-selected models prefer `device_from_model(...)` or an exported p
 
 ```python
 async with await connect_printer(device, BleakBluetoothConnector()) as printer:
-    await printer.print_text("Hello from TiMini")
+    await printer.print_text("Hello from rudietaPrint")
 ```
 
 `print_text(...)` uses the same text converter and print pipeline as a temporary `.txt` file.
@@ -329,7 +329,7 @@ for page in builder.iter_page_jobs("document.pdf"):
     await printer.send_job(page.job)
 ```
 
-If you later send these jobs through TiMini transport, use `ConnectedPrinter.send_job(...)` so runtime completion waits and step execution are applied. Built-in low-level connections accept only stream-only jobs directly.
+If you later send these jobs through rudietaPrint transport, use `ConnectedPrinter.send_job(...)` so runtime completion waits and step execution are applied. Built-in low-level connections accept only stream-only jobs directly.
 
 ## Build From Raster Data
 
@@ -387,7 +387,7 @@ render chunk independently.
 
 ## Custom Connector
 
-A custom connector lets you reuse TiMini protocol logic without using the built-in Bluetooth stack. It must connect using a `PrinterDevice` and return a connection with `send(job)` and `disconnect()`. The basic `send(job)` operation is the stream-only fallback used when a job has no execution steps.
+A custom connector lets you reuse rudietaPrint protocol logic without using the built-in Bluetooth stack. It must connect using a `PrinterDevice` and return a connection with `send(job)` and `disconnect()`. The basic `send(job)` operation is the stream-only fallback used when a job has no execution steps.
 
 ```python
 from timiniprint.devices import PrinterCatalog

@@ -140,7 +140,7 @@ jobs:
             ARM64) arch="arm64" ;;
             *) arch="$(echo "$arch" | tr '[:upper:]' '[:lower:]')" ;;
           esac
-          artifact_name="TiMini-Print-Command-Line-${{ matrix.platform_name }}-$arch"
+          artifact_name="rudietaPRINT-Command-Line-${{ matrix.platform_name }}-$arch"
           echo "arch=$arch" >> "$GITHUB_OUTPUT"
           echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
 
@@ -272,7 +272,7 @@ jobs:
             ARM64) arch="arm64" ;;
             *) arch="$(echo "$arch" | tr '[:upper:]' '[:lower:]')" ;;
           esac
-          artifact_name="TiMini-Print-GUI-${{ matrix.platform_name }}-$arch"
+          artifact_name="rudietaPRINT-GUI-${{ matrix.platform_name }}-$arch"
           echo "arch=$arch" >> "$GITHUB_OUTPUT"
           echo "artifact_name=$artifact_name" >> "$GITHUB_OUTPUT"
 

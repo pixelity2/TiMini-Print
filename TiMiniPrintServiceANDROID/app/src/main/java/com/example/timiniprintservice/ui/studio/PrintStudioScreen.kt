@@ -20,10 +20,12 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.timiniprintservice.R
 import com.example.timiniprintservice.SharedContent
 import com.example.timiniprintservice.SharedContentHolder
 import com.example.timiniprintservice.data.AppDataRepository
@@ -309,27 +311,39 @@ fun PrintStudioScreen(
         ) {
             Column(modifier = Modifier.padding(14.dp)) {
                 Text(
-                    text = "Options",
+                    text = stringResource(R.string.studio_print_options),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.Bold
                 )
 
-                Spacer(modifier = Modifier.height(6.dp))
+                Spacer(modifier = Modifier.height(8.dp))
 
+                // Print Method Selection (Graphical vs ASCII)
+                Text(
+                    text = stringResource(R.string.studio_print_method),
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Spacer(modifier = Modifier.height(4.dp))
                 Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { repo.setFirmwareTextMode(!prefs.firmwareTextMode) }
-                        .padding(vertical = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Checkbox(
-                        checked = prefs.firmwareTextMode,
-                        onCheckedChange = { repo.setFirmwareTextMode(it) }
+                    FilterChip(
+                        selected = !prefs.firmwareTextMode,
+                        onClick = { repo.setFirmwareTextMode(false) },
+                        label = { Text(stringResource(R.string.method_graphical_chip), fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f)
                     )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text("Firmware text mode", style = MaterialTheme.typography.bodyMedium)
+                    FilterChip(
+                        selected = prefs.firmwareTextMode,
+                        onClick = { repo.setFirmwareTextMode(true) },
+                        label = { Text(stringResource(R.string.method_ascii_chip), fontSize = 11.sp) },
+                        modifier = Modifier.weight(1f)
+                    )
                 }
+
+                Spacer(modifier = Modifier.height(8.dp))
 
                 Row(
                     modifier = Modifier
@@ -343,7 +357,7 @@ fun PrintStudioScreen(
                         onCheckedChange = { repo.setRotate90(it) }
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Rotate 90 deg", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.studio_rotate_90), style = MaterialTheme.typography.bodyMedium)
                 }
 
                 Row(
@@ -358,7 +372,7 @@ fun PrintStudioScreen(
                         onCheckedChange = { repo.setAutoRotatePhotos(it) }
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Auto-rotate photos for size", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.studio_auto_rotate), style = MaterialTheme.typography.bodyMedium)
                 }
 
                 Row(
@@ -373,7 +387,7 @@ fun PrintStudioScreen(
                         onCheckedChange = { repo.setTrimSideMargins(it) }
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Trim side margins", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.studio_trim_margins), style = MaterialTheme.typography.bodyMedium)
                 }
 
                 Row(
@@ -388,7 +402,7 @@ fun PrintStudioScreen(
                         onCheckedChange = { repo.setTrimVerticalMargins(it) }
                     )
                     Spacer(modifier = Modifier.width(8.dp))
-                    Text("Trim vertical margins", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.studio_trim_vertical), style = MaterialTheme.typography.bodyMedium)
                 }
 
                 HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
@@ -399,7 +413,7 @@ fun PrintStudioScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Darkness:",
+                        text = "${stringResource(R.string.studio_darkness)}:",
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.Medium
                     )
@@ -430,7 +444,7 @@ fun PrintStudioScreen(
         ) {
             Column(modifier = Modifier.padding(12.dp)) {
                 Text(
-                    text = "Dithering Algorithm",
+                    text = stringResource(R.string.studio_dither_mode),
                     style = MaterialTheme.typography.titleSmall,
                     fontWeight = FontWeight.SemiBold
                 )
@@ -485,7 +499,7 @@ fun PrintStudioScreen(
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
                     Text(
-                        text = "Contrast: ${if (prefs.contrast > 0) "+" else ""}${prefs.contrast}",
+                        text = stringResource(R.string.studio_contrast, "${if (prefs.contrast > 0) "+" else ""}${prefs.contrast}"),
                         style = MaterialTheme.typography.bodySmall
                     )
                     Slider(
@@ -499,7 +513,7 @@ fun PrintStudioScreen(
                             onClick = { repo.setContrast(0) },
                             contentPadding = PaddingValues(horizontal = 4.dp)
                         ) {
-                            Text("Reset", fontSize = 11.sp)
+                            Text(stringResource(R.string.btn_reset), fontSize = 11.sp)
                         }
                     }
                 }
@@ -510,7 +524,7 @@ fun PrintStudioScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Text("Invert Black & White", style = MaterialTheme.typography.bodyMedium)
+                    Text(stringResource(R.string.studio_invert), style = MaterialTheme.typography.bodyMedium)
                     Switch(
                         checked = prefs.invertColors,
                         onCheckedChange = { repo.setInvertColors(it) }
@@ -541,19 +555,19 @@ fun PrintStudioScreen(
                 Column(modifier = Modifier.weight(1f)) {
                     Text(
                         text = if (prefs.selectedPrinterAddress != null)
-                            "Target: ${prefs.selectedPrinterName ?: "Printer"}"
+                            stringResource(R.string.studio_target_printer, prefs.selectedPrinterName ?: "Printer")
                         else
-                            "No Printer Connected",
+                            stringResource(R.string.studio_no_printer),
                         style = MaterialTheme.typography.titleMedium,
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = prefs.selectedPrinterAddress ?: "Tap to scan & connect",
+                        text = prefs.selectedPrinterAddress ?: stringResource(R.string.studio_tap_to_connect),
                         style = MaterialTheme.typography.bodySmall
                     )
                 }
                 OutlinedButton(onClick = onNavigateToPrinters) {
-                    Text(if (prefs.selectedPrinterAddress != null) "Change" else "Select")
+                    Text(stringResource(if (prefs.selectedPrinterAddress != null) R.string.btn_change else R.string.btn_select))
                 }
             }
         }
@@ -671,10 +685,58 @@ fun PrintStudioScreen(
             shape = RoundedCornerShape(12.dp)
         ) {
             Text(
-                text = if (isPrinting) "Printing..." else "PRINT NOW",
+                text = if (isPrinting) "Printing..." else stringResource(R.string.btn_print),
                 style = MaterialTheme.typography.titleMedium,
                 fontWeight = FontWeight.Bold
             )
+        }
+
+        Spacer(modifier = Modifier.height(10.dp))
+
+        // Feed & Retract Action Buttons
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = {
+                    val address = prefs.selectedPrinterAddress ?: return@OutlinedButton
+                    coroutineScope.launch(Dispatchers.IO) {
+                        try {
+                            StudioStateManager.setPrintingState(true, "Feeding paper...", null)
+                            PrintExecutionManager.feedPaper(context, address, 80)
+                            StudioStateManager.setPrintingState(false, "Paper feed completed", true)
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            StudioStateManager.setPrintingState(false, "Feed failed: ${e.message}", false)
+                        }
+                    }
+                },
+                enabled = !isPrinting && !prefs.selectedPrinterAddress.isNullOrEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(stringResource(R.string.btn_feed))
+            }
+
+            OutlinedButton(
+                onClick = {
+                    val address = prefs.selectedPrinterAddress ?: return@OutlinedButton
+                    coroutineScope.launch(Dispatchers.IO) {
+                        try {
+                            StudioStateManager.setPrintingState(true, "Retracting paper...", null)
+                            PrintExecutionManager.retractPaper(context, address, 80)
+                            StudioStateManager.setPrintingState(false, "Paper retract completed", true)
+                        } catch (e: Exception) {
+                            e.printStackTrace()
+                            StudioStateManager.setPrintingState(false, "Retract failed: ${e.message}", false)
+                        }
+                    }
+                },
+                enabled = !isPrinting && !prefs.selectedPrinterAddress.isNullOrEmpty(),
+                modifier = Modifier.weight(1f)
+            ) {
+                Text(stringResource(R.string.btn_retract))
+            }
         }
 
         Spacer(modifier = Modifier.height(24.dp))

@@ -25,9 +25,11 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.timiniprintservice.R
 import com.example.timiniprintservice.catalog.DetectedPrinter
 import com.example.timiniprintservice.catalog.PrinterCatalog
 import com.example.timiniprintservice.catalog.PrinterModel
@@ -282,7 +284,7 @@ fun PrintersScreen(
             // Paired Printers Section
             item {
                 Text(
-                    text = "PAIRED DEVICES (${pairedDevices.size})",
+                    text = "${stringResource(R.string.printers_paired).uppercase()} (${pairedDevices.size})",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.secondary
@@ -348,23 +350,27 @@ fun PrintersScreen(
                             testStatusMessage = "Feeding paper on ${printer.name}..."
                             coroutineScope.launch(Dispatchers.IO) {
                                 try {
-                                    // Empty blank bitmap of 40 dots height
-                                    val blank = Bitmap.createBitmap(
-                                        printer.profile.printheadWidthPx,
-                                        40,
-                                        Bitmap.Config.ARGB_8888
-                                    )
-                                    blank.eraseColor(android.graphics.Color.WHITE)
-                                    PrintExecutionManager.printBitmaps(
-                                        context = context,
-                                        deviceAddress = printer.address,
-                                        bitmaps = listOf(blank),
-                                        feedLines = 4
-                                    )
+                                    PrintExecutionManager.feedPaper(context, printer.address, 80)
                                     testStatusMessage = "Feed completed on ${printer.name}"
                                 } catch (e: Exception) {
                                     e.printStackTrace()
                                     testStatusMessage = "Feed failed: ${e.message}"
+                                } finally {
+                                    testingPrinterAddress = null
+                                }
+                            }
+                        },
+                        onRetract = {
+                            stopScanning()
+                            testingPrinterAddress = printer.address
+                            testStatusMessage = "Retracting paper on ${printer.name}..."
+                            coroutineScope.launch(Dispatchers.IO) {
+                                try {
+                                    PrintExecutionManager.retractPaper(context, printer.address, 80)
+                                    testStatusMessage = "Retract completed on ${printer.name}"
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                    testStatusMessage = "Retract failed: ${e.message}"
                                 } finally {
                                     testingPrinterAddress = null
                                 }
@@ -381,7 +387,7 @@ fun PrintersScreen(
             item {
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = "NEARBY DISCOVERED PRINTERS (${discoveredDevices.size})",
+                    text = "${stringResource(R.string.printers_nearby).uppercase()} (${discoveredDevices.size})",
                     style = MaterialTheme.typography.labelMedium,
                     fontWeight = FontWeight.Bold,
                     color = MaterialTheme.colorScheme.secondary
@@ -447,22 +453,27 @@ fun PrintersScreen(
                             testStatusMessage = "Feeding paper on ${printer.name}..."
                             coroutineScope.launch(Dispatchers.IO) {
                                 try {
-                                    val blank = Bitmap.createBitmap(
-                                        printer.profile.printheadWidthPx,
-                                        40,
-                                        Bitmap.Config.ARGB_8888
-                                    )
-                                    blank.eraseColor(android.graphics.Color.WHITE)
-                                    PrintExecutionManager.printBitmaps(
-                                        context = context,
-                                        deviceAddress = printer.address,
-                                        bitmaps = listOf(blank),
-                                        feedLines = 4
-                                    )
+                                    PrintExecutionManager.feedPaper(context, printer.address, 80)
                                     testStatusMessage = "Feed completed on ${printer.name}"
                                 } catch (e: Exception) {
                                     e.printStackTrace()
                                     testStatusMessage = "Feed failed: ${e.message}"
+                                } finally {
+                                    testingPrinterAddress = null
+                                }
+                            }
+                        },
+                        onRetract = {
+                            stopScanning()
+                            testingPrinterAddress = printer.address
+                            testStatusMessage = "Retracting paper on ${printer.name}..."
+                            coroutineScope.launch(Dispatchers.IO) {
+                                try {
+                                    PrintExecutionManager.retractPaper(context, printer.address, 80)
+                                    testStatusMessage = "Retract completed on ${printer.name}"
+                                } catch (e: Exception) {
+                                    e.printStackTrace()
+                                    testStatusMessage = "Retract failed: ${e.message}"
                                 } finally {
                                     testingPrinterAddress = null
                                 }
@@ -554,10 +565,13 @@ fun PrinterDeviceCard(
     onSelect: () -> Unit,
     onTestPrint: () -> Unit,
     onFeed: () -> Unit,
+    onRetract: () -> Unit,
     onChangeModel: () -> Unit
 ) {
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onSelect),
         colors = CardDefaults.cardColors(
             containerColor = if (isSelected)
                 MaterialTheme.colorScheme.primaryContainer
@@ -578,9 +592,11 @@ fun PrinterDeviceCard(
                         fontWeight = FontWeight.Bold
                     )
                     Text(
-                        text = printer.address,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = Color.Gray
+                        text = stringResource(R.string.printers_mac, printer.address),
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace
+                        ),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.8f)
                     )
                 }
 
@@ -589,18 +605,18 @@ fun PrinterDeviceCard(
                         containerColor = MaterialTheme.colorScheme.primary,
                         contentColor = Color.White
                     ) {
-                        Text("ACTIVE", modifier = Modifier.padding(horizontal = 4.dp))
+                        Text(stringResource(R.string.btn_active), modifier = Modifier.padding(horizontal = 4.dp))
                     }
                 } else {
                     OutlinedButton(onClick = onSelect) {
-                        Text("Use This")
+                        Text(stringResource(R.string.btn_use_this))
                     }
                 }
             }
 
             Spacer(modifier = Modifier.height(8.dp))
 
-            // Detected Model & Protocol tags
+            // Detected Model, Protocol, and Transport tags
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -633,12 +649,13 @@ fun PrinterDeviceCard(
 
                 Surface(
                     shape = RoundedCornerShape(4.dp),
-                    color = Color.Gray.copy(alpha = 0.15f)
+                    color = MaterialTheme.colorScheme.tertiary.copy(alpha = 0.15f)
                 ) {
                     Text(
-                        text = if (printer.profile.useSpp) "CLASSIC SPP" else "BLE GATT",
+                        text = if (printer.profile.useSpp) "SPP" else "BLE",
                         fontSize = 11.sp,
-                        color = Color.DarkGray,
+                        fontWeight = FontWeight.SemiBold,
+                        color = MaterialTheme.colorScheme.tertiary,
                         modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
                     )
                 }
@@ -649,29 +666,41 @@ fun PrinterDeviceCard(
             // Diagnostic Action Buttons
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 Button(
                     onClick = onTestPrint,
                     enabled = !isTesting,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1.1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Text(if (isTesting) "Printing..." else "Test Print", fontSize = 12.sp)
+                    Text(if (isTesting) "..." else stringResource(R.string.btn_test_print), fontSize = 11.sp, maxLines = 1)
                 }
 
                 OutlinedButton(
                     onClick = onFeed,
                     enabled = !isTesting,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Text("Feed Paper", fontSize = 12.sp)
+                    Text(stringResource(R.string.btn_feed), fontSize = 11.sp, maxLines = 1)
+                }
+
+                OutlinedButton(
+                    onClick = onRetract,
+                    enabled = !isTesting,
+                    modifier = Modifier.weight(1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
+                ) {
+                    Text(stringResource(R.string.btn_retract), fontSize = 11.sp, maxLines = 1)
                 }
 
                 TextButton(
                     onClick = onChangeModel,
-                    modifier = Modifier.weight(1f)
+                    modifier = Modifier.weight(1.1f),
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 8.dp)
                 ) {
-                    Text("Change Model", fontSize = 12.sp)
+                    Text(stringResource(R.string.btn_change_model), fontSize = 11.sp, maxLines = 1)
                 }
             }
         }

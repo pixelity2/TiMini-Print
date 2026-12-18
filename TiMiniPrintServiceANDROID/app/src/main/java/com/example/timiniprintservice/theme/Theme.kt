@@ -31,17 +31,18 @@ private val LightColorScheme =
 
 @Composable
 fun TiMiniPrintServiceTheme(
-  darkTheme: Boolean = isSystemInDarkTheme(),
+  themeMode: String = "SYSTEM",
+  darkTheme: Boolean = when (themeMode.uppercase()) {
+    "LIGHT" -> false
+    "DARK" -> true
+    else -> isSystemInDarkTheme()
+  },
   // Dynamic color is available on Android 12+
-  dynamicColor: Boolean = true,
+  dynamicColor: Boolean = false,
   content: @Composable () -> Unit,
 ) {
   val colorScheme =
     when {
-      dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
-        val context = LocalContext.current
-        if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
-      }
       darkTheme -> DarkColorScheme
       else -> LightColorScheme
     }

@@ -25,6 +25,7 @@ import androidx.compose.ui.unit.sp
 import com.example.timiniprintservice.data.AppDataRepository
 import com.example.timiniprintservice.data.PrintHistoryEntry
 import com.example.timiniprintservice.data.PrintHistoryRepository
+import com.example.timiniprintservice.rendering.DitherMode
 import com.example.timiniprintservice.rendering.DocumentRenderer
 import com.example.timiniprintservice.transport.PrintExecutionManager
 import kotlinx.coroutines.Dispatchers
@@ -217,12 +218,21 @@ fun HistoryScreen(
                                         Toast.makeText(context, "rudietaPRINT: Printing KOPJE #$copyCount...", Toast.LENGTH_SHORT).show()
                                     }
 
+                                    val ditherMode = try {
+                                        DitherMode.valueOf(prefs.ditherMode)
+                                    } catch (e: Exception) {
+                                        DitherMode.ATKINSON
+                                    }
+
                                     PrintExecutionManager.printBitmaps(
                                         context = context,
                                         deviceAddress = activeAddress,
                                         bitmaps = watermarkedPages,
+                                        ditherMode = ditherMode,
                                         darkness = prefs.darkness,
-                                        feedLines = prefs.postPrintFeedLines
+                                        feedLines = prefs.postPrintFeedLines,
+                                        contrast = prefs.contrast,
+                                        invert = prefs.invertColors
                                     )
 
                                     // Save as copy in history

@@ -1,6 +1,6 @@
 # Contributing
 
-Thanks for helping TiMini-Print support more printers and work better across platforms. Keep each pull request focused on one change, explain what it fixes, and include the smallest useful tests.
+Thanks for helping rudietaPrint support more printers and work better across platforms. Keep each pull request focused on one change, explain what it fixes, and include the smallest useful tests.
 
 ## Before sending a change
 

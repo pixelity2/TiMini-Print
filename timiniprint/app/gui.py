@@ -20,15 +20,35 @@ try:
 except ImportError:
     winreg = None
 
-import pystray
+try:
+    import pystray
+except ImportError:
+    pystray = None
 from PIL import Image, ImageGrab
 
 from .diagnostics import emit_startup_warnings
 from ..app_settings import AppSettings
 from .. import reporting
-from ..devices import PrinterCatalog, PrinterDevice, ResolvedBluetoothTarget
-from ..licensing import license_text
+from ..devices import BluetoothTarget, PrinterCatalog, PrinterDevice, ResolvedBluetoothTarget
+from ..i18n import (
+    LANG_EN,
+    LANG_SQ,
+    LANG_SR,
+    SUPPORTED_LANGUAGES,
+    get_language,
+    set_language,
+    tr,
+)
+from .theme import THEME_DARK, THEME_LIGHT, apply_theme
+from ..licensing import RUDIETA_ATTRIBUTION, license_text
 from ..printing import PrintServer, install_system_printer_helper
+from ..printing.server import (
+    MultiServicePrintServer,
+    PRECONFIGURED_PRINT_SERVICES,
+    get_installed_windows_printers,
+    install_service_printer,
+    uninstall_service_printer,
+)
 from ..printing.connected import ConnectedPrinter, connect_printer
 from ..printing.errors import PrinterNotReadyError
 from ..printing.history import PrintHistory
@@ -38,9 +58,18 @@ from ..rendering.converters.text import TextConverter
 from ..rendering.formats import normalized_width
 from ..transport.bluetooth import BleakBluetoothConnector, BluetoothDiscovery, BluetoothScanResult
 from ..transport.bluetooth.types import DeviceTransport
-from ..update_check import UpdateCheckResult, check_for_updates, should_check_for_updates
+from ..update_check import UpdateCheckResult
 
 PAPER_MOTION_INTERVAL_MS = 1000
+
+_IMAGE_MODE_LABELS: dict[ImageMode, str] = {
+    ImageMode.GRAYSCALE: "Grayscale",
+    ImageMode.ATKINSON: "Atkinson",
+    ImageMode.FLOYD_STEINBERG: "Floyd–Steinberg",
+    ImageMode.BAYER_4: "Bayer 4×4",
+    ImageMode.BAYER_8: "Bayer 8×8",
+    ImageMode.THRESHOLD: "Threshold",
+}
 
 
 @dataclass(frozen=True)
@@ -118,7 +147,7 @@ class BleLoop:
         self._thread.join(timeout + 0.2)
 
 
-class TiMiniPrintGUI(tk.Tk):
+class RudietaPrintGUI(tk.Tk):
     def __init__(self, boot: bool = False) -> None:
         super().__init__()
         emit_startup_warnings()
@@ -166,14 +195,7 @@ class TiMiniPrintGUI(tk.Tk):
         self.image_mode_var = tk.StringVar()
         self._explicit_image_mode: ImageMode | None = None
         self._image_choice_map: dict[str, ImageMode] = {}
-        self._image_mode_labels = {
-            ImageMode.GRAYSCALE: "Grayscale",
-            ImageMode.ATKINSON: "Atkinson",
-            ImageMode.FLOYD_STEINBERG: "Floyd–Steinberg",
-            ImageMode.BAYER_4: "Bayer 4×4",
-            ImageMode.BAYER_8: "Bayer 8×8",
-            ImageMode.THRESHOLD: "Threshold",
-        }
+        self._image_mode_labels: dict[ImageMode, str] = dict(_IMAGE_MODE_LABELS)
         self.text_font_var = tk.StringVar()
         self.text_columns_var = tk.IntVar(value=35)
         self.text_wrap_var = tk.BooleanVar(value=True)
@@ -205,13 +227,41 @@ class TiMiniPrintGUI(tk.Tk):
         self.darkness_var.trace_add("write", self._on_darkness_changed)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
+        # Localization & Theme setup
+        stored_lang = AppSettings.read_str(self._config, "Interface", "language", fallback=LANG_EN)
+        set_language(stored_lang)
+        self.language_var = tk.StringVar(value=stored_lang)
+
+        stored_theme = AppSettings.read_str(self._config, "Interface", "theme", fallback=THEME_LIGHT)
+        self.theme_var = tk.StringVar(value=stored_theme)
+
+        stored_method = AppSettings.read_str(self._config, "Printing", "method", fallback="graphical")
+        self.print_method_var = tk.StringVar(value=stored_method)
+
+        stored_contrast = AppSettings.read_str(self._config, "Printing", "contrast", fallback="default")
+        self.contrast_var = tk.StringVar(value=stored_contrast)
+
+        self.auto_connect_var = tk.BooleanVar(
+            value=AppSettings.read_bool(self._config, "Bluetooth", "auto_connect", fallback=True)
+        )
+        self.advanced_mode_var = tk.BooleanVar(
+            value=AppSettings.read_bool(self._config, "Printing", "advanced_mode", fallback=True)
+        )
+        self.paper_used_m = AppSettings.read_float(self._config, "PaperMeter", "used_m", fallback=0.0)
+        self.paper_limit_m = AppSettings.read_float(self._config, "PaperMeter", "limit_m", fallback=4.5)
+        self._services_window: tk.Toplevel | None = None
+        self._wizard_window: tk.Toplevel | None = None
+
         self.bind_all("<Control-v>", self._on_paste)
         self.bind_all("<Control-V>", self._on_paste)
         self.bind_all("<Control-Key-v>", self._on_paste)
         self.bind_all("<Control-Key-V>", self._on_paste)
         self.bind_all("<<Paste>>", self._on_paste)
 
+        apply_theme(self, self.theme_var.get())
+        self._image_mode_labels = self._get_image_mode_labels()
         self._build_ui()
+        self._update_ui_texts()
 
         try:
             import windnd
@@ -225,32 +275,81 @@ class TiMiniPrintGUI(tk.Tk):
         self._layout_ready = True
         self._set_connected_state(False)
         self.after(100, self._process_queue)
-        self.after(200, self.scan)
+
+        # Prepopulate saved printer and initiate instant connection if available
+        saved_target = AppSettings.read_str(self._config, "Bluetooth", "device", fallback="").strip()
+        if saved_target:
+            saved_name = AppSettings.read_str(self._config, "Bluetooth", "name", fallback="SC05-3AEC").strip() or "Printer"
+            saved_label = f"{saved_name} (MAC: {saved_target}) [Saved]"
+            saved_dev = self._effective_selected_device()
+            if saved_dev:
+                self.device_map[saved_label] = saved_dev
+            self.device_combo["values"] = [saved_label]
+            self.device_var.set(saved_label)
+            if self.auto_connect_var.get():
+                self._queue_status(f"Connecting to saved printer ({saved_target})...")
+                self.after(300, self.connect)
+        else:
+            self.after(800, self.scan)
+
+        self.after(10000, self._auto_reconnect_tick)
+
+        if not AppSettings.read_bool(self._config, "General", "first_run_completed", fallback=False):
+            self.after(800, self.open_setup_wizard)
         
     def _build_ui(self) -> None:
-        padding = {"padx": 10, "pady": 6}
+        padding = {"padx": 10, "pady": 4}
 
-        device_frame = ttk.LabelFrame(self, text="Bluetooth")
-        device_frame.pack(fill="x", padx=10, pady=10)
-        device_frame.columnconfigure(1, weight=1)
+        # 1. Header Bar: Branding, Language, Theme
+        self.header_frame = ttk.Frame(self, style="Header.TFrame", padding=(10, 8))
+        self.header_frame.pack(fill="x", padx=10, pady=(6, 4))
 
-        ttk.Label(device_frame, text="Device:").grid(row=0, column=0, sticky="w", **padding)
-        self.device_combo = ttk.Combobox(device_frame, textvariable=self.device_var, width=48, state="readonly")
+        self.header_title = ttk.Label(self.header_frame, text=tr("app_title"), style="HeaderTitle.TLabel")
+        self.header_title.pack(side="left", anchor="w")
+
+        self.header_sub = ttk.Label(self.header_frame, text=" • for rudietaPOS", style="Muted.TLabel")
+        self.header_sub.pack(side="left", padx=(6, 0), anchor="w")
+
+        # Top-right controls: Theme toggle & Language selector
+        self.theme_toggle_btn = ttk.Button(
+            self.header_frame,
+            text="🌙 " + tr("theme_dark") if self.theme_var.get() == THEME_LIGHT else "☀️ " + tr("theme_light"),
+            command=self._toggle_theme,
+        )
+        self.theme_toggle_btn.pack(side="right", padx=(8, 0))
+
+        self.lang_combo = ttk.Combobox(self.header_frame, state="readonly", width=18)
+        self.lang_combo.pack(side="right", padx=(4, 0))
+        self.lang_combo.bind("<<ComboboxSelected>>", self._on_language_selected)
+
+        self.lang_label = ttk.Label(self.header_frame, text=tr("lbl_language"), style="Card.TLabel")
+        self.lang_label.pack(side="right", padx=(0, 4))
+        self._refresh_lang_combobox()
+
+        # 2. Bluetooth Connection Card
+        self.device_frame = ttk.LabelFrame(self, text=tr("card_connection"))
+        self.device_frame.pack(fill="x", padx=10, pady=6)
+        self.device_frame.columnconfigure(1, weight=1)
+
+        self.device_title_label = ttk.Label(self.device_frame, text=tr("lbl_printer"))
+        self.device_title_label.grid(row=0, column=0, sticky="w", **padding)
+        self.device_combo = ttk.Combobox(self.device_frame, textvariable=self.device_var, width=48, state="readonly")
         self.device_combo.grid(row=0, column=1, sticky="ew", **padding)
         self.device_combo.bind("<<ComboboxSelected>>", self._on_device_selection_changed)
 
-        self.refresh_button = ttk.Button(device_frame, text="Refresh", command=self.scan)
+        self.refresh_button = ttk.Button(self.device_frame, text=tr("btn_scan"), command=self.scan)
         self.refresh_button.grid(row=0, column=2, **padding)
-        ttk.Label(device_frame, text="Profile:").grid(row=1, column=0, sticky="w", **padding)
-        self.profile_label = ttk.Label(device_frame, textvariable=self.profile_var, width=48)
+        self.profile_title_label = ttk.Label(self.device_frame, text="Profile:")
+        self.profile_title_label.grid(row=1, column=0, sticky="w", **padding)
+        self.profile_label = ttk.Label(self.device_frame, textvariable=self.profile_var, width=48)
         self.profile_label.grid(row=1, column=1, sticky="ew", **padding)
 
-        self.connection_button = ttk.Button(device_frame, text="Connect", command=self.toggle_connection)
+        self.connection_button = ttk.Button(self.device_frame, text=tr("btn_connect"), command=self.toggle_connection)
         self.connection_button.grid(row=1, column=2, sticky="e", **padding)
-        self.manual_model_label = ttk.Label(device_frame, text="Treat as model:")
+        self.manual_model_label = ttk.Label(self.device_frame, text="Treat as model:")
         self.manual_model_label.grid(row=2, column=0, sticky="w", **padding)
         self.manual_model_combo = ttk.Combobox(
-            device_frame,
+            self.device_frame,
             textvariable=self.manual_model_var,
             values=list(self._manual_model_choice_map.keys()),
             width=48,
@@ -261,21 +360,23 @@ class TiMiniPrintGUI(tk.Tk):
         self.manual_model_label.grid_remove()
         self.manual_model_combo.grid_remove()
 
-        self.file_frame = ttk.LabelFrame(self, text="Files (Multi-Print)")
-        self.file_frame.pack(fill="x", padx=10, pady=10)
+        # 3. Document & Files Card
+        self.file_frame = ttk.LabelFrame(self, text=tr("card_files"))
+        self.file_frame.pack(fill="x", padx=10, pady=6)
         self.file_frame.columnconfigure(1, weight=1)
 
-        ttk.Label(self.file_frame, text="Files:").grid(row=0, column=0, sticky="w", **padding)
+        self.file_title_label = ttk.Label(self.file_frame, text="File / Image:")
+        self.file_title_label.grid(row=0, column=0, sticky="w", **padding)
         self.file_entry = ttk.Entry(self.file_frame, textvariable=self.file_var, width=48)
         self.file_entry.grid(row=0, column=1, sticky="ew", **padding)
 
         file_btn_frame = ttk.Frame(self.file_frame)
         file_btn_frame.grid(row=0, column=2, **padding)
-        self.browse_button = ttk.Button(file_btn_frame, text="Browse", command=self.browse)
+        self.browse_button = ttk.Button(file_btn_frame, text=tr("btn_browse"), command=self.browse)
         self.browse_button.pack(side="left", padx=(0, 4))
-        self.clear_button = ttk.Button(file_btn_frame, text="Clear", command=self.clear_files)
+        self.clear_button = ttk.Button(file_btn_frame, text=tr("btn_clear"), command=self.clear_files)
         self.clear_button.pack(side="left", padx=(0, 4))
-        self.history_button = ttk.Button(file_btn_frame, text="📜 History", command=self.open_history_window)
+        self.history_button = ttk.Button(file_btn_frame, text="📜 " + tr("btn_history"), command=self.open_history_window)
         self.history_button.pack(side="left")
 
         self.dnd_hint_label = ttk.Label(
@@ -286,32 +387,99 @@ class TiMiniPrintGUI(tk.Tk):
         )
         self.dnd_hint_label.grid(row=1, column=0, columnspan=3, sticky="w", padx=10, pady=(0, 4))
 
-        options_frame = ttk.LabelFrame(self, text="Options")
-        options_frame.pack(fill="x", padx=10, pady=10)
-        checks_frame = ttk.Frame(options_frame)
-        checks_frame.grid(row=0, column=0, columnspan=3, sticky="w", **padding)
+        # 4. Print Settings Card
+        self.options_frame = ttk.LabelFrame(self, text=tr("card_settings"))
+        self.options_frame.pack(fill="x", padx=10, pady=6)
+        self.options_frame.columnconfigure(1, weight=1)
+        self.options_frame.columnconfigure(3, weight=1)
+
+        # Row 0: Print Method & Contrast
+        self.method_label = ttk.Label(self.options_frame, text=tr("lbl_print_method"))
+        self.method_label.grid(row=0, column=0, sticky="w", **padding)
+        self.method_combo = ttk.Combobox(self.options_frame, state="readonly", width=28)
+        self.method_combo.grid(row=0, column=1, sticky="ew", **padding)
+        self.method_combo.bind("<<ComboboxSelected>>", self._on_method_selected)
+
+        self.contrast_label = ttk.Label(self.options_frame, text=tr("lbl_contrast"))
+        self.contrast_label.grid(row=0, column=2, sticky="w", **padding)
+        self.contrast_combo = ttk.Combobox(self.options_frame, state="readonly", width=22)
+        self.contrast_combo.grid(row=0, column=3, sticky="ew", **padding)
+        self.contrast_combo.bind("<<ComboboxSelected>>", self._on_contrast_selected)
+
+        # Row 1: Paper & Dithering
+        self.paper_label = ttk.Label(self.options_frame, text=tr("lbl_paper"))
+        self.paper_label.grid(row=1, column=0, sticky="w", **padding)
+        self.paper_combo = ttk.Combobox(
+            self.options_frame,
+            textvariable=self.paper_var,
+            width=28,
+            state="readonly",
+        )
+        self.paper_combo.grid(row=1, column=1, sticky="ew", **padding)
+        self.paper_combo.bind("<<ComboboxSelected>>", self._on_paper_selection_changed)
+
+        self.dithering_label = ttk.Label(self.options_frame, text=tr("lbl_dithering"))
+        self.dithering_label.grid(row=1, column=2, sticky="w", **padding)
+        self.image_mode_combo = ttk.Combobox(
+            self.options_frame, textvariable=self.image_mode_var, state="readonly", width=22
+        )
+        self.image_mode_combo.grid(row=1, column=3, sticky="ew", **padding)
+        self.image_mode_combo.bind("<<ComboboxSelected>>", self._on_image_mode_selected)
+
+        # Row 2: Darkness & Advanced Mode
+        self.darkness_label = ttk.Label(self.options_frame, text=tr("lbl_darkness"))
+        self.darkness_label.grid(row=2, column=0, sticky="w", **padding)
+        self.darkness_scale = tk.Scale(
+            self.options_frame,
+            from_=1,
+            to=5,
+            orient="horizontal",
+            resolution=1,
+            showvalue=False,
+            variable=self.darkness_var,
+        )
+        self.darkness_scale.grid(row=2, column=1, sticky="ew", **padding)
+        self.darkness_value_label = ttk.Label(self.options_frame, textvariable=self.darkness_var, width=2)
+        self.darkness_value_label.grid(row=2, column=2, sticky="w", **padding)
+        self.advanced_mode_check = ttk.Checkbutton(
+            self.options_frame,
+            text=tr("opt_mode_advanced"),
+            variable=self.advanced_mode_var,
+            command=self._on_advanced_mode_toggled,
+        )
+        self.advanced_mode_check.grid(row=2, column=3, sticky="w", **padding)
+
+        # Row 3: Checkboxes
+        checks_frame = ttk.Frame(self.options_frame)
+        checks_frame.grid(row=3, column=0, columnspan=4, sticky="w", **padding)
         self.text_mode_check = ttk.Checkbutton(
             checks_frame,
-            text="Firmware text mode",
+            text=tr("method_ascii"),
             variable=self.text_mode_var,
         )
-        self.text_mode_check.pack(side="left", padx=(0, 12))
+        self.auto_connect_check = ttk.Checkbutton(
+            checks_frame,
+            text=tr("lbl_auto_connect"),
+            variable=self.auto_connect_var,
+            command=self._on_auto_connect_changed,
+        )
+        self.auto_connect_check.pack(side="left", padx=(0, 12))
         self.rotate_90_check = ttk.Checkbutton(
             checks_frame,
-            text="Rotate 90 deg",
+            text=tr("lbl_rotate_90"),
             variable=self.rotate_90_var,
         )
         self.rotate_90_check.pack(side="left", padx=(0, 12))
         self.optimize_size_check = ttk.Checkbutton(
             checks_frame,
-            text="Auto-rotate photos for size",
+            text=tr("lbl_optimize_size"),
             variable=self.optimize_size_var,
             command=self._on_optimize_size_changed,
         )
         self.optimize_size_check.pack(side="left", padx=(0, 12))
         self.trim_margins_check = ttk.Checkbutton(
             checks_frame,
-            text="Trim side margins",
+            text=tr("lbl_trim_margins"),
             variable=self.trim_margins_var,
         )
         self.trim_margins_check.pack(side="left", padx=(0, 12))
@@ -321,70 +489,45 @@ class TiMiniPrintGUI(tk.Tk):
             variable=self.trim_top_bottom_margins_var,
         )
         self.trim_top_bottom_margins_check.pack(side="left")
-        ttk.Label(options_frame, text="Darkness:").grid(row=1, column=0, sticky="w", **padding)
-        self.darkness_scale = tk.Scale(
-            options_frame,
-            from_=1,
-            to=5,
-            orient="horizontal",
-            resolution=1,
-            showvalue=False,
-            variable=self.darkness_var,
-        )
-        self.darkness_scale.grid(row=1, column=1, sticky="ew", **padding)
-        self.darkness_value_label = ttk.Label(options_frame, textvariable=self.darkness_var, width=2)
-        self.darkness_value_label.grid(row=1, column=2, sticky="w", **padding)
-        startup_frame = ttk.Frame(options_frame)
-        startup_frame.grid(row=2, column=0, columnspan=3, sticky="w", **padding)
+
+        # Row 4: Startup & Virtual Print Server
+        startup_frame = ttk.Frame(self.options_frame)
+        startup_frame.grid(row=4, column=0, columnspan=4, sticky="w", **padding)
         self.start_on_boot_check = ttk.Checkbutton(
             startup_frame,
-            text="Start with Windows",
+            text=tr("lbl_start_on_boot"),
             variable=self.start_on_boot_var,
             command=self._on_start_on_boot_changed,
         )
         self.start_on_boot_check.pack(side="left", padx=(0, 12))
         self.auto_start_server_check = ttk.Checkbutton(
             startup_frame,
-            text="Auto-start Print Server",
+            text=tr("lbl_auto_start_server"),
             variable=self.auto_start_server_var,
             command=self._on_auto_start_server_changed,
         )
         self.auto_start_server_check.pack(side="left", padx=(0, 12))
-
-        self.paper_label = ttk.Label(options_frame, text="Paper:")
-        self.paper_label.grid(row=3, column=0, sticky="w", **padding)
-        self.paper_combo = ttk.Combobox(
-            options_frame,
-            textvariable=self.paper_var,
-            width=24,
-            state="readonly",
-        )
-        self.paper_combo.grid(row=2, column=1, sticky="w", **padding)
-        self.paper_combo.bind("<<ComboboxSelected>>", self._on_paper_selection_changed)
-        ttk.Label(options_frame, text="Dithering:").grid(row=3, column=0, sticky="w", **padding)
-        self.image_mode_combo = ttk.Combobox(
-            options_frame, textvariable=self.image_mode_var, state="readonly",
-        )
-        self.image_mode_combo.grid(row=3, column=1, sticky="ew", **padding)
-        self.image_mode_combo.bind("<<ComboboxSelected>>", self._on_image_mode_selected)
-
-        server_frame = ttk.Frame(options_frame)
-        server_frame.grid(row=4, column=0, columnspan=3, sticky="ew", **padding)
         self.server_check = ttk.Checkbutton(
-            server_frame,
-            text="Virtual Print Server (Port 9100)",
+            startup_frame,
+            text=tr("lbl_virtual_server"),
             variable=self.server_var,
             command=self._on_server_toggle_changed,
         )
         self.server_check.pack(side="left", padx=(0, 12))
         self.install_printer_button = ttk.Button(
-            server_frame,
-            text="Install System Printer (Ctrl+P)",
+            startup_frame,
+            text=tr("btn_install_printer"),
             command=self._install_system_printer_clicked,
         )
         self.install_printer_button.pack(side="left")
-        options_frame.columnconfigure(1, weight=1)
+        self.services_button = ttk.Button(
+            startup_frame,
+            text="⚙️ " + tr("card_services"),
+            command=self.open_services_window,
+        )
+        self.services_button.pack(side="left", padx=(8, 0))
 
+        # 5. TXT & PDF Options
         self.text_frame = ttk.LabelFrame(self, text="Txt Options")
         self.text_frame.columnconfigure(1, weight=1)
         ttk.Label(self.text_frame, text="Font:").grid(row=0, column=0, sticky="w", **padding)
@@ -416,10 +559,10 @@ class TiMiniPrintGUI(tk.Tk):
 
         self.pdf_frame = ttk.LabelFrame(self, text="PDF Options")
         self.pdf_frame.columnconfigure(1, weight=1)
-        ttk.Label(self.pdf_frame, text="Pages (e.g. 1-3,5):").grid(row=0, column=0, sticky="w", **padding)
+        ttk.Label(self.pdf_frame, text=tr("lbl_pdf_pages")).grid(row=0, column=0, sticky="w", **padding)
         self.pdf_pages_entry = ttk.Entry(self.pdf_frame, textvariable=self.pdf_pages_var, width=48)
         self.pdf_pages_entry.grid(row=0, column=1, sticky="ew", **padding)
-        ttk.Label(self.pdf_frame, text="Page gap (mm):").grid(row=1, column=0, sticky="w", **padding)
+        ttk.Label(self.pdf_frame, text=tr("lbl_page_gap")).grid(row=1, column=0, sticky="w", **padding)
         self.pdf_gap_scale = tk.Scale(
             self.pdf_frame,
             from_=0,
@@ -433,14 +576,38 @@ class TiMiniPrintGUI(tk.Tk):
         self.pdf_gap_value_label = ttk.Label(self.pdf_frame, textvariable=self.pdf_gap_var, width=4)
         self.pdf_gap_value_label.grid(row=1, column=2, sticky="w", **padding)
 
+        # 5b. Paper Roll Monitor Card
+        self.paper_meter_frame = ttk.LabelFrame(self, text=tr("card_paper_meter"))
+        self.paper_meter_frame.pack(fill="x", padx=10, pady=(0, 6))
+        pct = int(min(100.0, (self.paper_used_m / max(0.1, self.paper_limit_m)) * 100))
+        self.paper_meter_label = ttk.Label(
+            self.paper_meter_frame,
+            text=tr("lbl_paper_used").format(used=self.paper_used_m, total=self.paper_limit_m, percent=pct),
+        )
+        self.paper_meter_label.pack(side="left", padx=10, pady=4)
+        self.paper_meter_bar = ttk.Progressbar(
+            self.paper_meter_frame, orient="horizontal", mode="determinate", maximum=100, value=pct, length=150
+        )
+        self.paper_meter_bar.pack(side="left", padx=6, pady=4)
+        self.paper_meter_reset_btn = ttk.Button(
+            self.paper_meter_frame,
+            text=tr("btn_reset_paper"),
+            command=self._reset_paper_counter,
+        )
+        self.paper_meter_reset_btn.pack(side="right", padx=10, pady=4)
+
+        # 6. Movement & Action Frame
         self.action_frame = ttk.Frame(self)
         self.action_frame.pack(fill="x", padx=10, pady=10)
-        self.print_button = ttk.Button(self.action_frame, text="Print", command=self.print_file)
-        self.retract_button = ttk.Button(self.action_frame, text="Retract")
-        self.feed_button = ttk.Button(self.action_frame, text="Feed")
+        self.feed_button = ttk.Button(self.action_frame, text=tr("btn_feed"), style="Motion.TButton")
         self.feed_button.pack(side="left")
-        self.retract_button.pack(side="left", padx=(6, 0))
+        self.retract_button = ttk.Button(self.action_frame, text=tr("btn_retract"), style="Motion.TButton")
+        self.retract_button.pack(side="left", padx=(8, 0))
+
+        self.print_button = ttk.Button(self.action_frame, text=tr("btn_print"), style="Primary.TButton", command=self.print_file)
         self.print_button.pack(side="right")
+        self.update_button = ttk.Button(self.action_frame, text="Update", command=self.open_update_release)
+
         self.feed_button.bind("<ButtonPress-1>", lambda event: self._start_paper_motion("feed"))
         self.feed_button.bind("<ButtonRelease-1>", self._stop_paper_motion)
         self.feed_button.bind("<Leave>", self._stop_paper_motion)
@@ -448,9 +615,11 @@ class TiMiniPrintGUI(tk.Tk):
         self.retract_button.bind("<ButtonRelease-1>", self._stop_paper_motion)
         self.retract_button.bind("<Leave>", self._stop_paper_motion)
 
+        # 7. Status & Footer Bar
         status_frame = ttk.Frame(self)
-        status_frame.pack(fill="x", padx=10, pady=10)
-        ttk.Label(status_frame, text="Status:").pack(side="left")
+        status_frame.pack(fill="x", padx=10, pady=(4, 10))
+        self.status_title_label = ttk.Label(status_frame, text="Status:")
+        self.status_title_label.pack(side="left")
         self.show_unknown_check = ttk.Checkbutton(
             status_frame,
             text="Show unsupported",
@@ -459,21 +628,190 @@ class TiMiniPrintGUI(tk.Tk):
         )
         self.show_unknown_check.pack(side="right")
         ttk.Label(status_frame, text="|").pack(side="right", padx=6)
-        self.licenses_link = ttk.Label(status_frame, text="Licenses", cursor="hand2", takefocus=True)
+        self.licenses_link = ttk.Label(status_frame, text=tr("btn_licenses"), cursor="hand2", takefocus=True)
         self.licenses_link.bind("<Button-1>", self.show_licenses)
         self.licenses_link.bind("<Return>", self.show_licenses)
         self.licenses_link.bind("<space>", self.show_licenses)
         self.licenses_link.pack(side="right")
         ttk.Label(status_frame, text="|").pack(side="right", padx=6)
-        self.history_link = ttk.Label(status_frame, text="History", cursor="hand2", takefocus=True)
+        self.history_link = ttk.Label(status_frame, text=tr("btn_history"), cursor="hand2", takefocus=True)
         self.history_link.bind("<Button-1>", self.open_history_window)
         self.history_link.bind("<Return>", self.open_history_window)
         self.history_link.bind("<space>", self.open_history_window)
         self.history_link.pack(side="right")
+        ttk.Label(status_frame, text="|").pack(side="right", padx=6)
+        self.wizard_link = ttk.Label(status_frame, text=tr("btn_setup_wizard"), cursor="hand2", takefocus=True)
+        self.wizard_link.bind("<Button-1>", lambda e: self.open_setup_wizard())
+        self.wizard_link.bind("<Return>", lambda e: self.open_setup_wizard())
+        self.wizard_link.bind("<space>", lambda e: self.open_setup_wizard())
+        self.wizard_link.pack(side="right")
         ttk.Label(status_frame, textvariable=self.status_var).pack(side="left", padx=6, fill="x", expand=True)
 
+        self._refresh_method_combobox()
+        self._refresh_contrast_combobox()
         self._update_option_sections(self.file_var.get())
         self._refresh_paper_controls()
+
+    def _build_lang_choice_map(self) -> dict[str, str]:
+        return {name: code for code, name in SUPPORTED_LANGUAGES}
+
+    def _refresh_lang_combobox(self) -> None:
+        choice_map = self._build_lang_choice_map()
+        rev_map = {v: k for k, v in choice_map.items()}
+        current_code = get_language()
+        if hasattr(self, "lang_combo"):
+            self.lang_combo["values"] = list(choice_map.keys())
+            self.lang_combo.set(rev_map.get(current_code, list(choice_map.keys())[0]))
+
+    def _on_language_selected(self, _event=None) -> None:
+        choice_map = self._build_lang_choice_map()
+        selected_name = self.lang_combo.get()
+        lang_code = choice_map.get(selected_name, LANG_EN)
+        set_language(lang_code)
+        self.language_var.set(lang_code)
+        AppSettings.write_str(self._config, "Interface", "language", lang_code)
+        self.app_settings.save(self._config)
+        self._update_ui_texts()
+
+    def _toggle_theme(self) -> None:
+        current = self.theme_var.get()
+        new_theme = THEME_DARK if current == THEME_LIGHT else THEME_LIGHT
+        self.theme_var.set(new_theme)
+        AppSettings.write_str(self._config, "Interface", "theme", new_theme)
+        self.app_settings.save(self._config)
+        apply_theme(self, new_theme)
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.configure(
+                text="☀️ " + tr("theme_light") if new_theme == THEME_DARK else "🌙 " + tr("theme_dark")
+            )
+
+    def _build_method_choice_map(self) -> dict[str, str]:
+        return {
+            tr("method_graphical"): "graphical",
+            tr("method_ascii"): "ascii",
+        }
+
+    def _build_contrast_choice_map(self) -> dict[str, str]:
+        return {
+            tr("contrast_default"): "default",
+            tr("contrast_high"): "high",
+            tr("contrast_extreme"): "extreme",
+            tr("contrast_ultra"): "ultra",
+        }
+
+    def _refresh_method_combobox(self) -> None:
+        if not hasattr(self, "method_combo"):
+            return
+        choice_map = self._build_method_choice_map()
+        rev_map = {v: k for k, v in choice_map.items()}
+        current_val = self.print_method_var.get()
+        self.method_combo["values"] = list(choice_map.keys())
+        self.method_combo.set(rev_map.get(current_val, list(choice_map.keys())[0]))
+
+    def _refresh_contrast_combobox(self) -> None:
+        if not hasattr(self, "contrast_combo"):
+            return
+        choice_map = self._build_contrast_choice_map()
+        rev_map = {v: k for k, v in choice_map.items()}
+        current_val = self.contrast_var.get()
+        self.contrast_combo["values"] = list(choice_map.keys())
+        self.contrast_combo.set(rev_map.get(current_val, list(choice_map.keys())[0]))
+
+    def _on_method_selected(self, _event=None) -> None:
+        choice_map = self._build_method_choice_map()
+        val = choice_map.get(self.method_combo.get(), "graphical")
+        self.print_method_var.set(val)
+        AppSettings.write_str(self._config, "Printing", "method", val)
+        self.app_settings.save(self._config)
+
+    def _on_contrast_selected(self, _event=None) -> None:
+        choice_map = self._build_contrast_choice_map()
+        val = choice_map.get(self.contrast_combo.get(), "default")
+        self.contrast_var.set(val)
+        AppSettings.write_str(self._config, "Printing", "contrast", val)
+        self.app_settings.save(self._config)
+
+    def _update_ui_texts(self) -> None:
+        self.title(tr("app_title"))
+        if hasattr(self, "header_title"):
+            self.header_title.configure(text=tr("app_title"))
+        if hasattr(self, "lang_label"):
+            self.lang_label.configure(text=tr("lbl_language"))
+        if hasattr(self, "theme_toggle_btn"):
+            self.theme_toggle_btn.configure(
+                text="☀️ " + tr("theme_light") if self.theme_var.get() == THEME_DARK else "🌙 " + tr("theme_dark")
+            )
+        if hasattr(self, "device_frame"):
+            self.device_frame.configure(text=tr("card_connection"))
+        if hasattr(self, "device_title_label"):
+            self.device_title_label.configure(text=tr("lbl_printer"))
+        if hasattr(self, "refresh_button"):
+            self.refresh_button.configure(text=tr("btn_scan"))
+        if hasattr(self, "connection_button"):
+            is_connected = self.connected_printer is not None
+            self.connection_button.configure(text=tr("btn_disconnect") if is_connected else tr("btn_connect"))
+        if hasattr(self, "file_frame"):
+            self.file_frame.configure(text=tr("card_files"))
+        if hasattr(self, "browse_button"):
+            self.browse_button.configure(text=tr("btn_browse"))
+        if hasattr(self, "clear_button"):
+            self.clear_button.configure(text=tr("btn_clear"))
+        if hasattr(self, "history_button"):
+            self.history_button.configure(text="📜 " + tr("btn_history"))
+        if hasattr(self, "options_frame"):
+            self.options_frame.configure(text=tr("card_settings"))
+        if hasattr(self, "method_label"):
+            self.method_label.configure(text=tr("lbl_print_method"))
+        if hasattr(self, "contrast_label"):
+            self.contrast_label.configure(text=tr("lbl_contrast"))
+        if hasattr(self, "paper_label"):
+            self.paper_label.configure(text=tr("lbl_paper"))
+        if hasattr(self, "dithering_label"):
+            self.dithering_label.configure(text=tr("lbl_dithering"))
+        if hasattr(self, "darkness_label"):
+            self.darkness_label.configure(text=tr("lbl_darkness"))
+        if hasattr(self, "rotate_90_check"):
+            self.rotate_90_check.configure(text=tr("lbl_rotate_90"))
+        if hasattr(self, "optimize_size_check"):
+            self.optimize_size_check.configure(text=tr("lbl_optimize_size"))
+        if hasattr(self, "trim_margins_check"):
+            self.trim_margins_check.configure(text=tr("lbl_trim_margins"))
+        if hasattr(self, "start_on_boot_check"):
+            self.start_on_boot_check.configure(text=tr("lbl_start_on_boot"))
+        if hasattr(self, "auto_start_server_check"):
+            self.auto_start_server_check.configure(text=tr("lbl_auto_start_server"))
+        if hasattr(self, "server_check"):
+            self.server_check.configure(text=tr("lbl_virtual_server"))
+        if hasattr(self, "install_printer_button"):
+            self.install_printer_button.configure(text=tr("btn_install_printer"))
+        if hasattr(self, "feed_button"):
+            self.feed_button.configure(text=tr("btn_feed"))
+        if hasattr(self, "retract_button"):
+            self.retract_button.configure(text=tr("btn_retract"))
+        if hasattr(self, "print_button"):
+            self.print_button.configure(text=tr("btn_print"))
+        if hasattr(self, "licenses_link"):
+            self.licenses_link.configure(text=tr("btn_licenses"))
+        if hasattr(self, "history_link"):
+            self.history_link.configure(text=tr("btn_history"))
+        if hasattr(self, "wizard_link"):
+            self.wizard_link.configure(text=tr("btn_setup_wizard"))
+        if hasattr(self, "advanced_mode_check"):
+            self.advanced_mode_check.configure(text=tr("opt_mode_advanced"))
+        if hasattr(self, "auto_connect_check"):
+            self.auto_connect_check.configure(text=tr("lbl_auto_connect"))
+        if hasattr(self, "services_button"):
+            self.services_button.configure(text="⚙️ " + tr("card_services"))
+        if hasattr(self, "paper_meter_frame"):
+            self.paper_meter_frame.configure(text=tr("card_paper_meter"))
+        if hasattr(self, "paper_meter_reset_btn"):
+            self.paper_meter_reset_btn.configure(text=tr("btn_reset_paper"))
+        self._image_mode_labels = self._get_image_mode_labels()
+        self._refresh_image_options()
+        self._update_paper_meter_ui()
+        self._refresh_lang_combobox()
+        self._refresh_method_combobox()
+        self._refresh_contrast_combobox()
 
     def show_licenses(self, _event=None) -> None:
         if self._licenses_window is not None and self._licenses_window.winfo_exists():
@@ -496,8 +834,8 @@ class TiMiniPrintGUI(tk.Tk):
         vertical_scrollbar = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
         text.configure(yscrollcommand=vertical_scrollbar.set)
         text.grid(row=0, column=0, sticky="nsew")
-        vertical_scrollbar.grid(row=0, column=1, sticky="ns")
-        text.insert("1.0", license_text())
+        full_text = f"{RUDIETA_ATTRIBUTION}\n\n{'=' * 70}\n\n{license_text()}"
+        text.insert("1.0", full_text)
         text.configure(state="disabled")
 
         def close() -> None:
@@ -668,6 +1006,360 @@ class TiMiniPrintGUI(tk.Tk):
 
         window.protocol("WM_DELETE_WINDOW", close_history)
 
+    def _get_image_mode_labels(self) -> dict[ImageMode, str]:
+        if hasattr(self, "advanced_mode_var") and self.advanced_mode_var.get():
+            return {
+                ImageMode.GRAYSCALE: "Grayscale",
+                ImageMode.ATKINSON: "Atkinson",
+                ImageMode.FLOYD_STEINBERG: "Floyd–Steinberg",
+                ImageMode.BAYER_4: "Bayer 4×4",
+                ImageMode.BAYER_8: "Bayer 8×8",
+                ImageMode.THRESHOLD: "Threshold",
+            }
+        else:
+            return {
+                ImageMode.GRAYSCALE: tr("dither_simple_standard"),
+                ImageMode.ATKINSON: tr("dither_simple_clean"),
+                ImageMode.FLOYD_STEINBERG: tr("dither_simple_smooth"),
+                ImageMode.BAYER_4: "Bayer 4×4",
+                ImageMode.BAYER_8: tr("dither_simple_contrast"),
+                ImageMode.THRESHOLD: "Threshold",
+            }
+
+    def _on_advanced_mode_toggled(self) -> None:
+        AppSettings.write_bool(self._config, "Printing", "advanced_mode", self.advanced_mode_var.get())
+        self.app_settings.save(self._config)
+        self._image_mode_labels = self._get_image_mode_labels()
+        self._refresh_image_options()
+
+    def _on_auto_connect_changed(self) -> None:
+        AppSettings.write_bool(self._config, "Bluetooth", "auto_connect", self.auto_connect_var.get())
+        self.app_settings.save(self._config)
+
+    def _reset_paper_counter(self) -> None:
+        self.paper_used_m = 0.0
+        AppSettings.write_float(self._config, "PaperMeter", "used_m", 0.0)
+        self.app_settings.save(self._config)
+        self._update_paper_meter_ui()
+        self._queue_status("Paper roll counter reset to 0.0m")
+
+    def _record_paper_usage(self, meters: float) -> None:
+        self.paper_used_m += max(0.0, meters)
+        AppSettings.write_float(self._config, "PaperMeter", "used_m", self.paper_used_m)
+        self.app_settings.save(self._config)
+        self.after(0, self._update_paper_meter_ui)
+        if self.paper_used_m >= self.paper_limit_m:
+            self.after(0, self._notify_paper_low)
+
+    def _update_paper_meter_ui(self) -> None:
+        if not hasattr(self, "paper_meter_label"):
+            return
+        pct = int(min(100.0, (self.paper_used_m / max(0.1, self.paper_limit_m)) * 100))
+        self.paper_meter_label.configure(
+            text=tr("lbl_paper_used").format(used=self.paper_used_m, total=self.paper_limit_m, percent=pct)
+        )
+        self.paper_meter_bar["value"] = pct
+
+    def _notify_paper_low(self) -> None:
+        title = tr("app_title")
+        msg = tr("notify_paper_refill_needed").format(used=self.paper_used_m)
+        self._show_rejection_notification(title, msg)
+
+    def _on_print_rejected(self, client_addr=None) -> None:
+        self.reporter.warning("GUI", detail=f"Print rejected from {client_addr}: printer not connected")
+        title = tr("notify_print_rejected_title")
+        msg = tr("notify_print_rejected_msg")
+        self.after(0, lambda: self._show_rejection_notification(title, msg))
+
+    def _show_rejection_notification(self, title: str, message: str) -> None:
+        if hasattr(self, "tray_icon") and self.tray_icon:
+            try:
+                self.tray_icon.notify(message, title)
+                return
+            except Exception:
+                pass
+        try:
+            messagebox.showwarning(title, message, parent=self)
+        except Exception:
+            pass
+
+    def _auto_reconnect_tick(self) -> None:
+        if self._closing:
+            return
+        try:
+            if (
+                self.auto_connect_var.get()
+                and self.connected_printer is None
+                and not self._connecting
+                and not self._scan_busy
+            ):
+                saved_target = AppSettings.read_str(self._config, "Bluetooth", "device", fallback="").strip()
+                if saved_target and hasattr(self, "device_combo"):
+                    current_values = self.device_combo["values"]
+                    matched = False
+                    for val in current_values:
+                        if saved_target in val:
+                            self.device_combo.set(val)
+                            self._on_device_selection_changed()
+                            matched = True
+                            break
+                    if matched and not self.connected_printer:
+                        self.connect()
+        except Exception:
+            pass
+        finally:
+            self.after(10000, self._auto_reconnect_tick)
+
+    def open_services_window(self, _event=None) -> None:
+        if self._services_window is not None and self._services_window.winfo_exists():
+            self._services_window.lift()
+            self._services_window.focus_set()
+            return
+
+        window = tk.Toplevel(self)
+        self._services_window = window
+        window.title(tr("card_services"))
+        window.geometry("780x560")
+        window.minsize(680, 420)
+
+        header = ttk.Frame(window, padding=(12, 10))
+        header.pack(fill="x")
+        ttk.Label(
+            header,
+            text=tr("card_services"),
+            font=("Segoe UI", 12, "bold"),
+        ).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Install preconfigured Windows printers (Ports 9100–9105) for 1-click printing in POS & system dialogs.",
+            font=("Segoe UI", 8),
+            foreground="gray",
+        ).pack(anchor="w", pady=(2, 6))
+
+        content_frame = ttk.Frame(window, padding=(12, 0, 12, 10))
+        content_frame.pack(fill="both", expand=True)
+
+        installed_printers = set(get_installed_windows_printers())
+
+        cards_container = ttk.Frame(content_frame)
+        cards_container.pack(fill="both", expand=True)
+
+        for svc in PRECONFIGURED_PRINT_SERVICES:
+            s_frame = ttk.Frame(cards_container, relief="solid", borderwidth=1, padding=(8, 6))
+            s_frame.pack(fill="x", pady=4)
+            s_frame.columnconfigure(0, weight=1)
+
+            is_inst = svc["name"] in installed_printers
+
+            title_lbl = ttk.Label(
+                s_frame,
+                text=f"{svc['name']} (Port {svc['port']})",
+                font=("Segoe UI", 9, "bold"),
+            )
+            title_lbl.grid(row=0, column=0, sticky="w")
+
+            status_text = "✅ " + tr("status_installed") if is_inst else "❌ " + tr("status_not_installed")
+            status_lbl = ttk.Label(
+                s_frame,
+                text=status_text,
+                font=("Segoe UI", 8),
+            )
+            status_lbl.grid(row=0, column=1, padx=8, sticky="e")
+
+            desc_lbl = ttk.Label(
+                s_frame,
+                text=f"{svc['description']} • Method: {svc['method'].upper()} • Dark: {svc['blackening']}",
+                font=("Segoe UI", 8),
+                foreground="gray",
+            )
+            desc_lbl.grid(row=1, column=0, sticky="w", pady=(2, 0))
+
+            btn_frame = ttk.Frame(s_frame)
+            btn_frame.grid(row=1, column=1, sticky="e", pady=(2, 0))
+
+            action_btn = ttk.Button(btn_frame, width=16)
+            action_btn.pack(side="right")
+
+            def make_handler(service=svc, btn=action_btn, st_lbl=status_lbl):
+                def do_toggle():
+                    btn.state(["disabled"])
+                    curr_installed = set(get_installed_windows_printers())
+                    already = service["name"] in curr_installed
+                    def worker():
+                        if already:
+                            ok, msg = uninstall_service_printer(service)
+                        else:
+                            ok, msg = install_service_printer(service)
+                        def on_done():
+                            new_installed = set(get_installed_windows_printers())
+                            now_has = service["name"] in new_installed
+                            st_lbl.configure(text="✅ " + tr("status_installed") if now_has else "❌ " + tr("status_not_installed"))
+                            btn.configure(text=tr("btn_remove_service") if now_has else tr("btn_install_service"))
+                            btn.state(["!disabled"])
+                            if not ok:
+                                messagebox.showerror("Service Error", msg, parent=window)
+                        self.after(0, on_done)
+                    threading.Thread(target=worker, daemon=True).start()
+                return do_toggle
+
+            action_btn.configure(
+                text=tr("btn_remove_service") if is_inst else tr("btn_install_service"),
+                command=make_handler(),
+            )
+
+        bottom_bar = ttk.Frame(window, padding=(12, 10))
+        bottom_bar.pack(fill="x")
+
+        def install_all():
+            def worker():
+                for svc in PRECONFIGURED_PRINT_SERVICES:
+                    install_service_printer(svc)
+                self.after(0, lambda: self.open_services_window())
+            threading.Thread(target=worker, daemon=True).start()
+
+        def uninstall_all():
+            def worker():
+                for svc in PRECONFIGURED_PRINT_SERVICES:
+                    uninstall_service_printer(svc)
+                self.after(0, lambda: self.open_services_window())
+            threading.Thread(target=worker, daemon=True).start()
+
+        ttk.Button(bottom_bar, text="Install All", command=install_all).pack(side="left")
+        ttk.Button(bottom_bar, text="Remove All", command=uninstall_all).pack(side="left", padx=6)
+        ttk.Button(bottom_bar, text="Close", command=window.destroy).pack(side="right")
+
+        def on_close():
+            window.destroy()
+            self._services_window = None
+
+        window.protocol("WM_DELETE_WINDOW", on_close)
+
+    def open_setup_wizard(self, _event=None) -> None:
+        if self._wizard_window is not None and self._wizard_window.winfo_exists():
+            self._wizard_window.lift()
+            self._wizard_window.focus_set()
+            return
+
+        window = tk.Toplevel(self)
+        self._wizard_window = window
+        window.title(tr("wizard_title"))
+        window.geometry("620x540")
+        window.minsize(560, 440)
+
+        header = ttk.Frame(window, padding=12)
+        header.pack(fill="x")
+        ttk.Label(header, text="🧙 " + tr("wizard_title"), font=("Segoe UI", 13, "bold")).pack(anchor="w")
+        ttk.Label(
+            header,
+            text="Initial configuration wizard for small businesses and POS setups.",
+            font=("Segoe UI", 8),
+            foreground="gray",
+        ).pack(anchor="w", pady=(2, 0))
+
+        content = ttk.Frame(window, padding=12)
+        content.pack(fill="both", expand=True)
+
+        # Step 1: Language
+        s1_frame = ttk.LabelFrame(content, text=tr("lbl_language"), padding=8)
+        s1_frame.pack(fill="x", pady=(0, 8))
+        wiz_lang_combo = ttk.Combobox(
+            s1_frame,
+            values=[name for _, name in SUPPORTED_LANGUAGES],
+            state="readonly",
+            width=24,
+        )
+        current_lang_name = dict((c, n) for c, n in SUPPORTED_LANGUAGES).get(get_language(), "English")
+        wiz_lang_combo.set(current_lang_name)
+        wiz_lang_combo.pack(side="left", padx=4)
+        def on_wiz_lang(_evt=None):
+            choice_map = self._build_lang_choice_map()
+            code = choice_map.get(wiz_lang_combo.get(), LANG_EN)
+            set_language(code)
+            self.language_var.set(code)
+            AppSettings.write_str(self._config, "Interface", "language", code)
+            self.app_settings.save(self._config)
+            self._update_ui_texts()
+        wiz_lang_combo.bind("<<ComboboxSelected>>", on_wiz_lang)
+
+        # Step 2: Printer Setup
+        s2_frame = ttk.LabelFrame(content, text=tr("wizard_step_printer"), padding=8)
+        s2_frame.pack(fill="x", pady=(0, 8))
+        wiz_status_lbl = ttk.Label(
+            s2_frame,
+            text=f"Status: {self.status_var.get()}",
+            font=("Segoe UI", 9),
+        )
+        wiz_status_lbl.pack(side="left", padx=4)
+        wiz_connect_btn = ttk.Button(
+            s2_frame,
+            text=tr("btn_scan"),
+            command=self.scan,
+        )
+        wiz_connect_btn.pack(side="right", padx=4)
+
+        # Step 3: Paper Roll Check
+        s3_frame = ttk.LabelFrame(content, text=tr("wizard_step_paper"), padding=8)
+        s3_frame.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            s3_frame,
+            text=tr("first_boot_check_paper"),
+            wraplength=540,
+            font=("Segoe UI", 9),
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        paper_roll_lbl = ttk.Label(
+            s3_frame,
+            text=f"Default Roll Length: {self.paper_limit_m:.1f} meters",
+            font=("Segoe UI", 8),
+            foreground="gray",
+        )
+        paper_roll_lbl.pack(anchor="w", padx=4)
+
+        # Step 4: Windows Print Services
+        s4_frame = ttk.LabelFrame(content, text=tr("wizard_step_services"), padding=8)
+        s4_frame.pack(fill="x", pady=(0, 8))
+        ttk.Label(
+            s4_frame,
+            text="Install recommended Windows receipt services (FAST + QUALITY) for seamless Ctrl+P printing.",
+            wraplength=540,
+            font=("Segoe UI", 8),
+        ).pack(anchor="w", padx=4, pady=(0, 4))
+        def install_recommended():
+            def worker():
+                for svc in PRECONFIGURED_PRINT_SERVICES[:3]:
+                    install_service_printer(svc)
+                self.after(0, lambda: messagebox.showinfo("Installed", "Recommended Windows print services installed!", parent=window))
+            threading.Thread(target=worker, daemon=True).start()
+        wiz_install_btn = ttk.Button(
+            s4_frame,
+            text="Install Recommended Services",
+            command=install_recommended,
+        )
+        wiz_install_btn.pack(side="left", padx=4)
+
+        footer = ttk.Frame(window, padding=12)
+        footer.pack(fill="x")
+
+        def finish_wizard():
+            AppSettings.write_bool(self._config, "General", "first_run_completed", True)
+            self.app_settings.save(self._config)
+            window.destroy()
+            self._wizard_window = None
+
+        ttk.Button(
+            footer,
+            text=tr("wizard_finish"),
+            style="Primary.TButton",
+            command=finish_wizard,
+        ).pack(side="right")
+
+        def on_close():
+            AppSettings.write_bool(self._config, "General", "first_run_completed", True)
+            self.app_settings.save(self._config)
+            window.destroy()
+            self._wizard_window = None
+
+        window.protocol("WM_DELETE_WINDOW", on_close)
+
     def _process_queue(self) -> None:
         if self._closing:
             return
@@ -685,9 +1377,17 @@ class TiMiniPrintGUI(tk.Tk):
                 device = payload
                 self._set_connected_state(True, device)
             elif action == "disconnected":
+                was_connected = self.connected_device is not None or self.connected_printer is not None
                 self._set_connected_state(False)
+                if was_connected and not self._closing:
+                    self._show_rejection_notification(tr("app_title"), tr("notify_disconnected"))
             elif action == "error":
                 self.status_var.set(f"Error: {payload}")
+                err_text = str(payload).lower()
+                if "battery" in err_text:
+                    self._show_rejection_notification(tr("app_title"), tr("notify_low_battery"))
+                elif "paper" in err_text or "cover" in err_text:
+                    self._show_rejection_notification(tr("app_title"), tr("notify_out_of_paper"))
             elif action == "connecting":
                 self._set_connecting_state(bool(payload))
             elif action == "update_available":
@@ -707,7 +1407,7 @@ class TiMiniPrintGUI(tk.Tk):
             if result is not None and not self._closing:
                 self.queue.put(("update_available", result))
 
-        threading.Thread(target=run_check, name="timiniprint-gui-update-check", daemon=True).start()
+        threading.Thread(target=run_check, name="rudietaprint-gui-update-check", daemon=True).start()
 
     def _show_update_button(self, result: UpdateCheckResult) -> None:
         self._update_release_url = result.release_url
@@ -727,7 +1427,7 @@ class TiMiniPrintGUI(tk.Tk):
         status = " [unpaired]" if device.paired is False else ""
         source = self._device_source_label(device)
         if name:
-            return f"{name}{source} ({device.address}){transport}{status}"
+            return f"{name}{source} (MAC: {device.address}){transport}{status}"
         return f"{device.address}{source}{transport}{status}"
 
     def _manual_device_label(self, item: ManualBluetoothSelection) -> str:
@@ -736,7 +1436,7 @@ class TiMiniPrintGUI(tk.Tk):
         status = " [unpaired]" if item.paired is False else ""
         source = " [manual model required]"
         if name:
-            return f"{name}{source} ({item.address}){transport}{status}"
+            return f"{name}{source} (MAC: {item.address}){transport}{status}"
         return f"{item.address}{source}{transport}{status}"
 
     def _device_source_label(self, device) -> str:
@@ -774,10 +1474,35 @@ class TiMiniPrintGUI(tk.Tk):
         self.device_map = {self._device_label(device): device for device in devices}
 
         labels = list(self.device_map.keys())
+        saved_target = AppSettings.read_str(self._config, "Bluetooth", "device", fallback="").strip()
+
+        matched_saved_label = None
+        if saved_target:
+            for l in labels:
+                if saved_target in l:
+                    matched_saved_label = l
+                    break
+            if not matched_saved_label:
+                saved_name = AppSettings.read_str(self._config, "Bluetooth", "name", fallback="SC05-3AEC").strip() or "Printer"
+                saved_label = f"{saved_name} (MAC: {saved_target}) [Saved]"
+                saved_dev = self._effective_selected_device()
+                if saved_dev:
+                    self.device_map[saved_label] = saved_dev
+                    labels.insert(0, saved_label)
+                    matched_saved_label = saved_label
 
         self.device_combo["values"] = labels
         current = self.device_var.get()
-        if labels:
+
+        if matched_saved_label:
+            self.device_var.set(matched_saved_label)
+            if (
+                self.auto_connect_var.get()
+                and self.connected_printer is None
+                and not self._connecting
+            ):
+                self.after(200, self.connect)
+        elif labels:
             if current in labels:
                 self.device_var.set(current)
             elif not self.connected_device:
@@ -831,7 +1556,7 @@ class TiMiniPrintGUI(tk.Tk):
             finally:
                 self._scan_busy = False
 
-        threading.Thread(target=run_scan, name="timiniprint-gui-scan", daemon=True).start()
+        threading.Thread(target=run_scan, name="rudietaprint-gui-scan", daemon=True).start()
 
     def _scan_result_status_count(self, result: BluetoothScanResult) -> int:
         return len(self._scan_devices_for_display(result))
@@ -850,6 +1575,16 @@ class TiMiniPrintGUI(tk.Tk):
                 self.connected_printer = fut.result()
                 self._queue_status(reporting.STATUS_CONNECT_DONE)
                 self.queue.put(("connected", self.connected_printer.printer_device()))
+                addr = getattr(device, "address", "") or getattr(getattr(device, "transport_target", None), "display_address", "")
+                if addr:
+                    AppSettings.write_str(self._config, "Bluetooth", "device", addr)
+                    name = getattr(device, "display_name", "") or getattr(getattr(device, "transport_target", None), "display_name", "")
+                    if name:
+                        AppSettings.write_str(self._config, "Bluetooth", "name", name)
+                    target = getattr(device, "transport_target", None)
+                    is_ble = bool(target and getattr(target, "ble_endpoint", None) is not None)
+                    AppSettings.write_str(self._config, "Bluetooth", "transport", "ble" if is_ble else "classic")
+                    self.app_settings.save(self._config)
             except Exception as exc:
                 self._queue_error(reporting.ERROR_CONNECT_FAILED, detail=str(exc), exc=exc)
                 self.queue.put(("connecting", False))
@@ -886,7 +1621,8 @@ class TiMiniPrintGUI(tk.Tk):
         self.ble_loop.submit(connected.disconnect(), callback=done)
 
     def _install_system_printer_clicked(self) -> None:
-        ok, msg = install_system_printer_helper()
+        selected_method = self.print_method_var.get() if hasattr(self, "print_method_var") else "graphical"
+        ok, msg = install_system_printer_helper(method=selected_method)
         if ok:
             messagebox.showinfo("System Printer Installed", msg)
         else:
@@ -903,15 +1639,15 @@ class TiMiniPrintGUI(tk.Tk):
     def _on_server_toggle_changed(self) -> None:
         if self.server_var.get():
             if self.print_server is None:
-                self.print_server = PrintServer(
+                self.print_server = MultiServicePrintServer(
                     printer_provider=lambda: self._get_async_connected_printer(),
                     host="127.0.0.1",
-                    port=9100,
-                    settings=self._build_settings,
                     reporter=self.reporter,
+                    on_print_rejected=self._on_print_rejected,
+                    on_job_printed=self._record_paper_usage,
                 )
                 self.ble_loop.submit(self.print_server.start())
-                self.reporter.debug("GUI", detail="Started Virtual Print Server on port 9100")
+                self.reporter.debug("GUI", detail="Started Multi-Service Virtual Print Server (Ports 9100-9105)")
         else:
             if self.print_server is not None:
                 server = self.print_server
@@ -951,9 +1687,7 @@ class TiMiniPrintGUI(tk.Tk):
         except Exception as exc:
             self._queue_error("Failed to update Windows startup registry", detail=str(exc))
 
-    async def _get_async_connected_printer(self) -> ConnectedPrinter:
-        if self.connected_printer is None:
-            raise RuntimeError("Printer is not connected in rudietaPRINT GUI")
+    async def _get_async_connected_printer(self) -> ConnectedPrinter | None:
         return self.connected_printer
 
     @staticmethod
@@ -1163,6 +1897,26 @@ class TiMiniPrintGUI(tk.Tk):
                 display_name=selected.display_name,
                 transport_target=selected.target.transport_target,
             )
+        # Fallback to saved Bluetooth device address if scan has not finished
+        saved_target = AppSettings.read_str(self._config, "Bluetooth", "device", fallback="").strip()
+        if saved_target:
+            saved_name = AppSettings.read_str(self._config, "Bluetooth", "name", fallback="SC05-3AEC").strip() or "Printer"
+            saved_trans = AppSettings.read_str(self._config, "Bluetooth", "transport", fallback="classic").strip().lower()
+            from ..devices.device import BluetoothEndpoint, BluetoothEndpointTransport, BluetoothTarget
+            is_ble = (saved_trans == "ble")
+            trans = BluetoothEndpointTransport.BLE if is_ble else BluetoothEndpointTransport.CLASSIC
+            ep = BluetoothEndpoint(name=saved_name, address=saved_target, paired=True, transport=trans)
+            target = BluetoothTarget(
+                classic_endpoint=None if is_ble else ep,
+                ble_endpoint=ep if is_ble else None,
+                display_address=ep.address,
+                transport_badge="[ble]" if is_ble else "[classic]",
+            )
+            matches = self.catalog.detect_model(saved_name)
+            if matches:
+                return self.catalog.device_from_match(matches[0], display_name=saved_name, transport_target=target)
+            default_model = getattr(self.catalog, "default_model", None) or list(self.catalog.models)[0].model_key
+            return self.catalog.device_from_model(default_model, display_name=saved_name, transport_target=target)
         return None
 
     def _selected_manual_target(self) -> ManualBluetoothSelection | None:
@@ -1295,9 +2049,16 @@ class TiMiniPrintGUI(tk.Tk):
         if modes and self._explicit_image_mode not in modes:
             self._explicit_image_mode = None
         mode = self._explicit_image_mode or (modes[0] if modes else None)
-        self._image_choice_map = {self._image_mode_labels[value]: value for value in modes}
+        if not self._image_mode_labels:
+            self._image_mode_labels = self._get_image_mode_labels()
+        self._image_choice_map = {
+            self._image_mode_labels.get(value, _IMAGE_MODE_LABELS.get(value, value.value)): value
+            for value in modes
+        }
         self.image_mode_combo["values"] = list(self._image_choice_map)
-        self.image_mode_var.set(self._image_mode_labels[mode] if mode in modes else "")
+        self.image_mode_var.set(
+            self._image_mode_labels.get(mode, _IMAGE_MODE_LABELS.get(mode, mode.value)) if mode in modes else ""
+        )
         self._set_widget_state(self.image_mode_combo, self.connected_device is not None and len(modes) > 1)
 
     def _build_settings(self) -> PrintSettings:
@@ -1315,12 +2076,23 @@ class TiMiniPrintGUI(tk.Tk):
                 page_gap_mm = int(self.pdf_gap_var.get())
             except (ValueError, TypeError):
                 page_gap_mm = 0
+        is_ascii = False
+        if hasattr(self, "print_method_var"):
+            is_ascii = (self.print_method_var.get() == "ascii")
+        elif hasattr(self, "text_mode_var"):
+            is_ascii = bool(self.text_mode_var.get())
+
+        contrast_val = "default"
+        if hasattr(self, "contrast_var"):
+            contrast_val = self.contrast_var.get()
+
         return PrintSettings(
             image_mode=self._image_choice_map.get(self.image_mode_var.get()),
-            text_mode=self.text_mode_var.get(),
+            text_mode=is_ascii,
             rotate_90_clockwise=self.rotate_90_var.get(),
             optimize_image_size=self.optimize_size_var.get(),
             blackening=self.darkness_var.get(),
+            contrast=contrast_val,
             paper_preset_key=self._selected_paper_key(),
             text_font=self.text_font_var.get().strip() or None,
             text_columns=self.text_columns_var.get(),
@@ -1344,7 +2116,7 @@ class TiMiniPrintGUI(tk.Tk):
 
         connected = self.connected_printer
         if connected is None:
-            messagebox.showerror("Not Connected", "Please connect to a printer first before printing.")
+            messagebox.showerror(tr("app_title"), tr("printer_not_connected"), parent=self)
             return
 
         settings = self._build_settings()
@@ -1359,6 +2131,7 @@ class TiMiniPrintGUI(tk.Tk):
                     self._queue_status(reporting.STATUS_PRINT_SENT)
 
                 retention = AppSettings.read_int(self._config, "History", "retention_hours", fallback=168)
+                self._record_paper_usage(0.12 * total)
                 p_name = getattr(self.connected_device, "display_name", "Printer")
                 for path in files_to_print:
                     try:
@@ -1488,6 +2261,10 @@ class TiMiniPrintGUI(tk.Tk):
             self._set_widget_state(self.feed_button, True)
             self._set_widget_state(self.retract_button, True)
             self._set_widget_state(self.print_button, True)
+            if hasattr(self, "method_combo"):
+                self._set_widget_state(self.method_combo, True)
+            if hasattr(self, "contrast_combo"):
+                self._set_widget_state(self.contrast_combo, True)
             self._set_connection_button("Disconnect", True)
             self._refresh_manual_model_controls()
             self._refresh_paper_controls()
@@ -1519,6 +2296,10 @@ class TiMiniPrintGUI(tk.Tk):
         self._set_widget_state(self.feed_button, False)
         self._set_widget_state(self.retract_button, False)
         self._set_widget_state(self.print_button, False)
+        if hasattr(self, "method_combo"):
+            self._set_widget_state(self.method_combo, False)
+        if hasattr(self, "contrast_combo"):
+            self._set_widget_state(self.contrast_combo, False)
         self._set_connection_button("Connect", True)
         self._stop_paper_motion()
         self._refresh_manual_model_controls()
@@ -1563,7 +2344,14 @@ class TiMiniPrintGUI(tk.Tk):
         self._refresh_manual_model_controls()
 
     def _set_connection_button(self, label: str, enabled: bool) -> None:
-        self.connection_button.configure(text=label)
+        if label == "Disconnect":
+            self.connection_button.configure(text=tr("btn_disconnect"))
+        elif label == "Connect":
+            self.connection_button.configure(text=tr("btn_connect"))
+        elif label == "Connecting...":
+            self.connection_button.configure(text=tr("status_connecting"))
+        else:
+            self.connection_button.configure(text=label)
         self._set_widget_state(self.connection_button, enabled)
 
     @staticmethod
@@ -1582,11 +2370,14 @@ class TiMiniPrintGUI(tk.Tk):
         self.device_combo.configure(state=state)
 
     def _hide_window(self) -> None:
+        if pystray is None:
+            self._quit_app()
+            return
         self.withdraw()
         self._show_tray_icon()
 
     def _show_tray_icon(self) -> None:
-        if hasattr(self, "tray_icon") and self.tray_icon:
+        if pystray is None or (hasattr(self, "tray_icon") and self.tray_icon):
             return
             
         def create_image():
@@ -1616,6 +2407,12 @@ class TiMiniPrintGUI(tk.Tk):
         self._closing = True
         self._stop_paper_motion()
         try:
+            if self.print_server is not None:
+                future = self.ble_loop.submit(self.print_server.stop())
+                future.result(timeout=2.0)
+        except Exception:
+            pass
+        try:
             if self.connected_printer is not None:
                 future = self.ble_loop.submit(self.connected_printer.disconnect())
                 future.result(timeout=2.0)
@@ -1626,13 +2423,19 @@ class TiMiniPrintGUI(tk.Tk):
             self.destroy()
 
     def _on_close(self) -> None:
-        self._hide_window()
+        if pystray is None:
+            self._quit_app()
+        else:
+            self._hide_window()
+
+
+TiMiniPrintGUI = RudietaPrintGUI
 
 
 def main(args: list[str] | None = None) -> int:
     args = args or []
     boot_mode = "--boot" in args
-    app = TiMiniPrintGUI(boot=boot_mode)
+    app = RudietaPrintGUI(boot=boot_mode)
     
     if boot_mode:
         app.after(0, app._hide_window)

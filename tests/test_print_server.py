@@ -9,6 +9,7 @@ from unittest.mock import AsyncMock, MagicMock
 from timiniprint.printing.server import (
     DirectoryWatcher,
     PrintServer,
+    clean_escpos_payload_to_text,
     detect_payload_file_extension,
     install_system_printer_helper,
     parse_escpos_raster,
@@ -114,9 +115,50 @@ class TestPrintServer(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(test_file.exists())
 
     def test_install_system_printer_helper_signature(self):
-        ok, msg = install_system_printer_helper(printer_name="Test_Virtual_Printer")
+        ok, msg = install_system_printer_helper(printer_name="Test_Virtual_Printer", method="graphical")
         self.assertIsInstance(ok, bool)
         self.assertIsInstance(msg, str)
+
+        ok2, msg2 = install_system_printer_helper(printer_name="Test_Virtual_Printer", method="ascii")
+        self.assertIsInstance(ok2, bool)
+        self.assertIsInstance(msg2, str)
+
+    def test_clean_escpos_payload_to_text(self):
+        raw = b"\x1b@\x1ba\x01\x1bE\x01RECEIPT #101\n\x1ba\x00Total: 25.50 EUR\n\x1dV\x00"
+        cleaned = clean_escpos_payload_to_text(raw)
+        self.assertIn("RECEIPT #101", cleaned)
+        self.assertIn("Total: 25.50 EUR", cleaned)
+        self.assertNotIn("\x1b", cleaned)
+        self.assertNotIn("\x1d", cleaned)
+
+    async def test_print_server_rejection_when_disconnected(self):
+        rejected_calls = []
+
+        def on_rejected(client_addr):
+            rejected_calls.append(client_addr)
+
+        # Provider that returns None (disconnected)
+        server = PrintServer(
+            printer_provider=lambda: None,
+            host="127.0.0.1",
+            port=0,
+        )
+        server.on_print_rejected = on_rejected
+        actual_server = await server.start()
+        assigned_port = actual_server.sockets[0].getsockname()[1]
+
+        try:
+            reader, writer = await asyncio.open_connection("127.0.0.1", assigned_port)
+            writer.write(b"Rejected print payload")
+            await writer.drain()
+            writer.close()
+            await writer.wait_closed()
+
+            await asyncio.sleep(0.1)
+
+            self.assertEqual(len(rejected_calls), 1)
+        finally:
+            await server.stop()
 
 
 if __name__ == "__main__":

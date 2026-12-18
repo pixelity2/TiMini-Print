@@ -28,6 +28,8 @@ private class FakeDataRepository : DataRepository {
 
     override fun saveSelectedPrinter(name: String, address: String, modelKey: String, profileKey: String) {}
     override fun setDarkness(darkness: Int) {}
+    override fun setContrast(contrast: Int) {}
+    override fun setInvertColors(enabled: Boolean) {}
     override fun setDitherMode(mode: String) {}
     override fun setPostPrintFeedLines(lines: Int) {}
     override fun setFirmwareTextMode(enabled: Boolean) {}
@@ -35,5 +37,10 @@ private class FakeDataRepository : DataRepository {
     override fun setAutoRotatePhotos(enabled: Boolean) {}
     override fun setTrimSideMargins(enabled: Boolean) {}
     override fun setTrimVerticalMargins(enabled: Boolean) {}
+    override fun setStudioInputMode(mode: String) {}
+    override fun setStudioNoteText(text: String) {}
     override fun setHistoryRetentionHours(hours: Int) {}
+    override fun setLanguage(lang: String) {}
+    override fun setThemeMode(mode: String) {}
 }
+

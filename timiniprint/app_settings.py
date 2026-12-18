@@ -53,6 +53,33 @@ class AppSettings:
             parser.add_section(section)
         parser.set(section, option, str(value))
 
+    @staticmethod
+    def read_str(parser: configparser.ConfigParser, section: str, option: str, fallback: str = "") -> str:
+        if not parser.has_section(section) or not parser.has_option(section, option):
+            return fallback
+        return parser.get(section, option, fallback=fallback)
+
+    @staticmethod
+    def write_str(parser: configparser.ConfigParser, section: str, option: str, value: str) -> None:
+        if not parser.has_section(section):
+            parser.add_section(section)
+        parser.set(section, option, str(value))
+
+    @staticmethod
+    def read_float(parser: configparser.ConfigParser, section: str, option: str, fallback: float = 0.0) -> float:
+        if not parser.has_section(section) or not parser.has_option(section, option):
+            return fallback
+        try:
+            return parser.getfloat(section, option, fallback=fallback)
+        except Exception:
+            return fallback
+
+    @staticmethod
+    def write_float(parser: configparser.ConfigParser, section: str, option: str, value: float) -> None:
+        if not parser.has_section(section):
+            parser.add_section(section)
+        parser.set(section, option, str(round(value, 3)))
+
 
 
 def default_app_settings_path() -> Path:

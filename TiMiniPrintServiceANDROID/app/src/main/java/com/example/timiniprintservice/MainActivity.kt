@@ -13,6 +13,15 @@ import androidx.compose.material3.Surface
 import androidx.compose.ui.Modifier
 import com.example.timiniprintservice.theme.TiMiniPrintServiceTheme
 
+import android.content.res.Configuration
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.platform.LocalConfiguration
+import com.example.timiniprintservice.data.AppDataRepository
+import java.util.Locale
+
 class MainActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -20,13 +29,39 @@ class MainActivity : ComponentActivity() {
         handleIncomingIntent(intent)
 
         enableEdgeToEdge()
+        val repo = AppDataRepository.getInstance(applicationContext)
+
         setContent {
-            TiMiniPrintServiceTheme {
-                Surface(
-                    modifier = Modifier.fillMaxSize(),
-                    color = MaterialTheme.colorScheme.background
-                ) {
-                    MainNavigation()
+            val prefs by repo.preferences.collectAsState()
+            val locale = remember(prefs.appLanguage) {
+                when (prefs.appLanguage) {
+                    "sq" -> Locale.forLanguageTag("sq")
+                    "sr" -> Locale.forLanguageTag("sr")
+                    else -> Locale.ENGLISH
+                }
+            }
+            val currentConfig = LocalConfiguration.current
+            val baseContext = androidx.compose.ui.platform.LocalContext.current
+            val localizedConfig = remember(locale, currentConfig) {
+                Configuration(currentConfig).apply {
+                    setLocale(locale)
+                }
+            }
+            val localizedContext = remember(baseContext, localizedConfig) {
+                baseContext.createConfigurationContext(localizedConfig)
+            }
+
+            CompositionLocalProvider(
+                LocalConfiguration provides localizedConfig,
+                androidx.compose.ui.platform.LocalContext provides localizedContext
+            ) {
+                TiMiniPrintServiceTheme(themeMode = prefs.themeMode) {
+                    Surface(
+                        modifier = Modifier.fillMaxSize(),
+                        color = MaterialTheme.colorScheme.background
+                    ) {
+                        MainNavigation()
+                    }
                 }
             }
         }

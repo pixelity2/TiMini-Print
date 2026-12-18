@@ -53,14 +53,14 @@ class UpdateChecker:
         check_interval: timedelta = DEFAULT_CHECK_INTERVAL,
         timeout_sec: float = DEFAULT_TIMEOUT_SEC,
     ) -> UpdateCheckResult | None:
-        if os.environ.get("TIMINIPRINT_NO_UPDATE_CHECK"):
+        if os.environ.get("RUDIETAPRINT_NO_UPDATE_CHECK") or os.environ.get("TIMINIPRINT_NO_UPDATE_CHECK"):
             return None
         now = _utc(now or datetime.now(timezone.utc))
         try:
             settings = self.settings.load()
         except Exception:
             return None
-        if not os.environ.get("TIMINIPRINT_UPDATE_CHECK"):
+        if not (os.environ.get("RUDIETAPRINT_UPDATE_CHECK") or os.environ.get("TIMINIPRINT_UPDATE_CHECK")):
             try:
                 enabled = settings.getboolean(
                     UPDATE_SECTION,
@@ -119,7 +119,7 @@ class UpdateChecker:
 
 
 def should_check_for_updates(*, source_builds: bool = False) -> bool:
-    if os.environ.get("TIMINIPRINT_UPDATE_CHECK"):
+    if os.environ.get("RUDIETAPRINT_UPDATE_CHECK") or os.environ.get("TIMINIPRINT_UPDATE_CHECK"):
         return True
     return False
 
@@ -150,7 +150,7 @@ def check_for_updates(
 def fetch_latest_release_from_github(timeout_sec: float = DEFAULT_TIMEOUT_SEC) -> ReleaseInfo:
     request = urllib.request.Request(
         GITHUB_LATEST_RELEASE_API,
-        headers={"User-Agent": f"TiMini-Print/{__version__}"},
+        headers={"User-Agent": f"rudietaPRINT/{__version__}"},
     )
     with urllib.request.urlopen(request, timeout=timeout_sec) as response:
         payload = json.loads(response.read().decode("utf-8"))

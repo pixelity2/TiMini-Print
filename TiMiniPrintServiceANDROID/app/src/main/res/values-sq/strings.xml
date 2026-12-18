@@ -1,0 +1,74 @@
+<resources>
+    <string name="app_name">rudietaPRINT</string>
+    <string name="nav_studio">Studio</string>
+    <string name="nav_printers">Printerat</string>
+    <string name="nav_history">Historiku</string>
+    <string name="nav_settings">Cilësimet</string>
+
+    <string name="btn_print">PRINTO TANI</string>
+    <string name="btn_feed">Nxirr Letër</string>
+    <string name="btn_retract">Kthe Letër</string>
+    <string name="btn_connect">Lidhu</string>
+    <string name="btn_disconnect">Shkëputu</string>
+    <string name="btn_active">AKTIV</string>
+    <string name="btn_use_this">Përdor Këtë</string>
+    <string name="btn_test_print">Printo Test</string>
+    <string name="btn_change_model">Ndrysho Modelin</string>
+    <string name="btn_scan">Kërko Printera</string>
+    <string name="btn_scanning">Duke kërkuar...</string>
+    <string name="btn_clear_all">Pastro Gjithçka</string>
+    <string name="btn_reprint">Printo KOPJE</string>
+    <string name="btn_close">Mbyll</string>
+    <string name="btn_reset">Rivendos</string>
+    <string name="btn_select">Zgjidh</string>
+    <string name="btn_change">Ndrysho</string>
+
+    <string name="studio_tab_image">Foto</string>
+    <string name="studio_tab_pdf">Dokument PDF</string>
+    <string name="studio_tab_text">Shënim Tekst</string>
+    <string name="studio_target_printer">Printeri: %1$s</string>
+    <string name="studio_no_printer">Nuk ka printer të lidhur</string>
+    <string name="studio_tap_to_connect">Prekni për të kërkuar &amp; lidhur</string>
+    <string name="studio_choose_photo">Zgjidh Foto</string>
+    <string name="studio_choose_pdf">Zgjidh PDF</string>
+    <string name="studio_print_options">Cilësimet e Printimit</string>
+    <string name="studio_print_method">Metoda e Printimit</string>
+    <string name="method_graphical">Grafike (Raster - Kualitet Maksimal)</string>
+    <string name="method_ascii">ASCII (Tekst Direkt - I Shpejtë)</string>
+    <string name="method_graphical_chip">Grafike (Raster)</string>
+    <string name="method_ascii_chip">ASCII (Tekst)</string>
+    <string name="studio_dither_mode">Algoritmi i Dithering</string>
+    <string name="studio_contrast">Kontrasti: %1$s</string>
+    <string name="studio_invert">Inverto të Zezën &amp; të Bardhën</string>
+    <string name="studio_rotate_90">Rrotullo 90°</string>
+    <string name="studio_auto_rotate">Përshtat fotot horizontale</string>
+    <string name="studio_trim_margins">Hiq hapësirat anësore</string>
+    <string name="studio_trim_vertical">Hiq hapësirat vertikale</string>
+    <string name="studio_darkness">Errësira</string>
+    <string name="studio_feed_lines">Vija Letre</string>
+
+    <string name="printers_title">Printerat e Gjetur</string>
+    <string name="printers_subtitle">Printera termikë Bluetooth BLE &amp; Klasikë</string>
+    <string name="printers_paired">Pajisjet e Çiftuara</string>
+    <string name="printers_nearby">Pajisjet Afër</string>
+    <string name="printers_no_devices">Nuk u gjet asnjë printer ende</string>
+    <string name="printers_mac">MAC: %1$s</string>
+
+    <string name="settings_title">Cilësimet &amp; Preferencat</string>
+    <string name="settings_subtitle">Standardet globale, gjuha, dhe tema</string>
+    <string name="settings_language">Gjuha</string>
+    <string name="settings_theme">Tema</string>
+    <string name="theme_system">Standardi i Sistemit</string>
+    <string name="theme_light">E Bardhë (Light)</string>
+    <string name="theme_dark">E Zezë (Dark)</string>
+    <string name="settings_darkness_title">Errësira Standarde e Printimit</string>
+    <string name="settings_contrast_title">Kontrasti Standard i Printimit</string>
+    <string name="settings_about_title">Rreth Nesh &amp; Licencat</string>
+    <string name="settings_attribution">rudietaPRINT\nModifikuar nga Rudieta eServices L.L.C., krijuar për rudietaPOS.\nKrijuesi origjinal: Daniel Banecki (TiMini-Print).\nLicencuar nën Licencën Apache 2.0.</string>
+
+    <string name="history_title">Historiku i Printimit</string>
+    <string name="history_subtitle">Historiku &amp; Riprintimi i Kopjeve (KOPJE)</string>
+    <string name="history_retention">Fshirja automatike e historikut:</string>
+    <string name="history_reprint_kopje">Printo KOPJE</string>
+    <string name="badge_kopje">*** KOPJE / COPY / KOPIJA ***</string>
+</resources>

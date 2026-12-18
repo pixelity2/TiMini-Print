@@ -182,7 +182,7 @@ A33, A40, A41III, A43, A4300, AI01, AN01, APA41, APA46Y, APA49H, D100, D11, D110
 
 # Unsupported or missing printer?
 
-The commercial [TiMini Print mobile app at timiniprint.com](https://timiniprint.com/#supported-printers) supports a much larger printer catalogue, including “Marklife”, “Guguji”, “Memobird”, “Youdao”, “Snap & Tag”, “WalkPrint”, “Paperang”, and many others.
+The commercial [rudietaPrint mobile app at timiniprint.com](https://timiniprint.com/#supported-printers) supports a much larger printer catalogue, including “Marklife”, “Guguji”, “Memobird”, “Youdao”, “Snap & Tag”, “WalkPrint”, “Paperang”, and many others.
 
 If your printer is still missing, you can order a custom driver implementation directly in the [mobile app at timiniprint.com](https://timiniprint.com/) or, for broader work, [contact me](#looking-for-broader-support-or-implementation).
 

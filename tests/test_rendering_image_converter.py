@@ -74,7 +74,7 @@ class RenderingImageConverterTests(unittest.TestCase):
 
         self.assertEqual(page.image.size, (1, 2))
         self.assertEqual(
-            list(page.image.getdata()),
+            list(getattr(page.image, "get_flattened_data", page.image.getdata)()),
             [(255, 255, 255), (0, 0, 0)],
         )
 

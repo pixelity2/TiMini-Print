@@ -638,6 +638,21 @@ class RenderingDocumentRendererTests(unittest.TestCase):
         self.assertEqual(image.page_flow, PageFlow.PAGED)
         self.assertEqual(pdf.page_flow, PageFlow.PAGED)
 
+    def test_contrast_enhancement_handles_mode_1_and_multitone(self) -> None:
+        renderer = DocumentRenderer(image_loader=lambda _path: _test_image("RGB"))
+        settings_contrast = PrintSettings(contrast="high")
+        
+        # Test text page (renders as mode "1")
+        text_plan = renderer.plan_text("Hello Contrast Test", self.device, settings_contrast)
+        page = renderer.preview_page(text_plan, text_plan.pages[0], self.device, settings_contrast)
+        self.assertGreater(page.width, 0)
+        
+        # Test image page (renders as mode "RGB")
+        img_plan = renderer.plan_document(RenderDocument("label.png"), self.device, settings_contrast)
+        img_page = renderer.preview_page(img_plan, img_plan.pages[0], self.device, settings_contrast)
+        self.assertGreater(img_page.width, 0)
+
+
     def _family_device(self, family: ProtocolFamily):
         return replace(
             self.device,
